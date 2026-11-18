@@ -1,0 +1,6 @@
+streamlit
+yfinance
+mplfinance
+pillow
+google-genai
+six

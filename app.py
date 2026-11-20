@@ -32,7 +32,7 @@ API_KEY = "AQ.Ab8RN6K-H5QtYUZjmhQYMix1By598gclgzdeZVO8-bRQ_vxeug"
 
 st.set_page_config(page_title="AI 단기 스윙 주식 분석기", layout="wide")
 st.title("📈 2~3주 단기 스윙 AI 주식 분석기")
-st.write("미국 주식 티커를 입력하면 볼린저 밴드 차트, RSI, 5년 EPS 추이, 실적발표일, 공포지수(VIX)를 종합해 매매 타점을 분석합니다.")
+st.write("티커를 입력하면 볼린저 밴드, RSI, 5년 EPS 추이, 실적발표일, VIX를 계산해 명확한 매매 타점과 손익비를 제시합니다.")
 
 col_input, col_btn = st.columns([3, 1])
 with col_input:
@@ -98,7 +98,6 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     hist_labels = []
     hist_values = []
 
-    # 1. 과거 최대 5개년 연간 EPS 추출
     try:
         inc = stock_obj.income_stmt
         if inc is not None and not inc.empty:
@@ -108,8 +107,7 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
                     eps_row = inc.loc[row_name].dropna()
                     break
             if eps_row is not None and not eps_row.empty:
-                eps_row = eps_row.sort_index()  # 과거 -> 최신 순 정렬
-                eps_row = eps_row.tail(5)
+                eps_row = eps_row.sort_index().tail(5)
                 for dt_idx, val in eps_row.items():
                     yr_str = str(pd.to_datetime(dt_idx).year)
                     hist_labels.append(yr_str)
@@ -117,14 +115,12 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     except Exception:
         pass
 
-    # 연간 재무제표가 비어있을 경우 Trailing EPS로 보완
     if not hist_values:
         t_eps = info_dict.get("trailingEps")
         if isinstance(t_eps, (int, float)):
             hist_labels.append(f"{datetime.now().year - 1}(TTM)")
             hist_values.append(float(t_eps))
 
-    # 2. 향후 예상 EPS (올해 예상 0y, 내년 예상 +1y) 추출
     est_labels = []
     est_values = []
     base_year = int(hist_labels[-1][:4]) if hist_labels and hist_labels[-1][:4].isdigit() else datetime.now().year
@@ -141,7 +137,6 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     except Exception:
         pass
 
-    # earnings_estimate가 없을 경우 stock.info의 예상치로 보완
     if not est_values:
         cur_yr_eps = info_dict.get("epsCurrentYear")
         fwd_eps = info_dict.get("forwardEps") or info_dict.get("epsForward")
@@ -159,7 +154,6 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     if not all_values:
         return None, "EPS 데이터 없음"
 
-    # 3. 그래프 그리기 (한글 깨짐 방지를 위해 차트 내부 라벨은 영문/숫자 표기)
     eps_filename = f"{ticker_symbol}_eps_chart.png"
     fig, ax = plt.subplots(figsize=(8, 4.8), dpi=130)
 
@@ -172,14 +166,11 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
         ax.bar(x_est, est_values, width=0.52, color="#F59E0B", edgecolor="#B45309",
                hatch="//", label="Expected EPS (Est.)")
 
-    # 추세 연결선
     ax.plot(range(len(all_values)), all_values, color="#1E293B", marker="o", linewidth=1.6, markersize=5)
 
-    # 0 기준선 (적자 연도가 있을 경우 대비)
     if min(all_values) < 0:
         ax.axhline(0, color="#DC2626", linestyle="--", linewidth=1)
 
-    # 막대 위/아래에 정확한 EPS 수치 표시
     y_span = max(all_values) - min(all_values) if max(all_values) != min(all_values) else abs(max(all_values)) or 1.0
     offset = y_span * 0.04
     for idx, val in enumerate(all_values):
@@ -254,7 +245,7 @@ if run_btn:
             except Exception:
                 market_mood = "확인 불가"
 
-            # 상단 핵심 지표 요약 표시 (2줄 구성으로 모바일에서도 깔끔하게 표시)
+            # 상단 핵심 지표 요약 표시
             m1, m2, m3 = st.columns(3)
             m1.metric("현재 주가", f"${current_price:.2f}")
             m2.metric("밴드 내 위치(%B)", f"{band_pos:.1f}%")
@@ -279,7 +270,7 @@ if run_btn:
             # 5년 EPS 및 향후 예상 EPS 그래프 생성
             eps_chart_filename, eps_trend_summary = build_eps_chart(stock, info, ticker)
 
-            # 2개 차트를 나란히 배치
+            # 2개 차트 배치
             chart_col1, chart_col2 = st.columns(2)
             with chart_col1:
                 st.subheader(f"📊 {ticker} 볼린저 밴드 일봉 차트")
@@ -294,34 +285,43 @@ if run_btn:
                 else:
                     st.info("해당 종목의 과거 5년 EPS 상세 데이터를 불러올 수 없습니다.")
 
-            # AI 스윙 분석 요청
+            # AI 스윙 분석 요청 (단정적이고 수치 중심적인 지시 프롬프트)
             client = genai.Client(api_key=API_KEY)
             chart_image = Image.open(chart_filename)
 
             prompt = f"""
-너는 2~3주 보유를 원칙으로 하는 주식 단기 스윙 트레이딩 전문가야.
-{ticker}의 기술적 지표, 5년 EPS 추이와 향후 예상 EPS, 다음 실적발표일, 시장 심리(VIX)를 종합해 매매 전략을 분석해 줘.
+너는 2~3주 단기 스윙 트레이딩 전문 퀀트 트레이더다.
+나와 지인들만 보는 실전 매매 기준표이므로 애매모호한 표현을 완전히 배제하고 확실한 숫자와 단정적인 행동 지침만 제시해라.
 
-[1. 기술적 지표 및 최근 추세]
-- 현재 주가: ${current_price:.2f} (최근 5거래일 종가 흐름: {recent_trend_str})
-- 볼린저 밴드 상단: ${upper_band:.2f} / 중심선(20일선): ${ma20_line:.2f} / 하단: ${lower_band:.2f}
-- 밴드 내 위치(%B): {band_pos:.1f}% (0%=하단, 50%=중심선, 100%=상단)
-- 14일 RSI: {current_rsi:.1f}
+[절대 규칙 - 어길 시 실격]
+1. "~할 수 있습니다", "~로 보입니다", "상황에 따라 다릅니다", "신중한 접근이 필요합니다", "개인 판단에 맡깁니다" 같은 회피성·추측성 문장을 절대 쓰지 마라. 모든 문장은 "~이다", "~한다", "~에서 매수하고 ~에서 손절한다"로 단정 지어 끝내라.
+2. 가격을 두루뭉술한 범위로 뭉개지 말고 정확한 단일 달러 가격($000.00)으로 지정해라.
+3. 진입가 대비 1차·2차 목표가 수익률(+%)과 손절가 손실률(-%), 손익비(Risk:Reward = 1 : X.X)를 반드시 계산해서 적어라.
 
-[2. 5년 실적(EPS) 추이, 향후 예상치 및 실적발표 일정]
+[분석 대상 데이터: {ticker}]
+- 현재 주가: ${current_price:.2f} (최근 5거래일 종가: {recent_trend_str})
+- 볼린저 밴드: 상단 ${upper_band:.2f} / 중심선(20일선) ${ma20_line:.2f} / 하단 ${lower_band:.2f}
+- 밴드 내 위치(%B): {band_pos:.1f}% / 14일 RSI: {current_rsi:.1f}
 - 연간 EPS 추이(과거 -> 향후 예상): {eps_trend_summary}
-- 최근 12개월 EPS(Trailing): {trailing_eps} / 향후 예상 EPS(Forward): {forward_eps}
-- 월가 애널리스트 평균 목표주가: ${target_mean}
+- 최근 12개월 EPS: {trailing_eps} / 향후 예상 EPS: {forward_eps} / 월가 평균 목표주가: ${target_mean}
 - 다음 실적발표 예정일: {earnings_date_str} ({earnings_dday})
+- 시장 공포지수(VIX): {market_mood}
 
-[3. 시장 공포·탐욕 심리]
-- 현재 시장 상태(VIX): {market_mood}
+아래 양식 그대로 군더더기 없이 작성해라:
 
-다음 항목을 포함해서 읽기 쉽게 리포트를 작성해 줘:
-1. 차트 추세 및 볼린저 밴드·RSI 위치 평가
-2. 5년 EPS 성장 추세, 향후 예상 EPS 변화 및 실적발표일({earnings_date_str}, {earnings_dday})에 따른 이벤트 리스크 진단
-3. 현재 시점 매수 적합도 (적극 매수 / 분할 매수 / 관망 / 매도 중 택1 및 근거)
-4. 2~3주 스윙 기준 구체적인 추천 매수가, 목표 익절가(1차/2차), 손절 라인
+### 🎯 최종 행동 지침: [즉시 시장가 진입 / 지정가 눌림목 대기 / 진입 금지(회피)] 중 택1
+* **핵심 근거 3줄 요약:** (차트 위치, RSI, EPS 성장성을 숫자로 3줄 단정 요약)
+
+### 💰 2~3주 스윙 확정 타점표
+* **진입가:** $000.00 (현재가 대비 괴리율 0.0%)
+* **1차 목표가 (50% 익절):** $000.00 (진입가 대비 +0.0%)
+* **2차 목표가 (전량 익절):** $000.00 (진입가 대비 +0.0%)
+* **절대 손절가:** $000.00 (진입가 대비 -0.0% / 종가 기준 이탈 시 즉시 손절)
+* **손익비:** 1 : 0.0 (2차 목표가 기준)
+
+### ⚠️ 무효화 조건 및 실적발표({earnings_date_str}, {earnings_dday}) 대응
+* **전략 폐기 조건:** 진입 전이라도 주가가 $000.00을 먼저 깨거나 돌파하면 이 시나리오는 즉시 폐기한다.
+* **실적발표 대응:** ({earnings_dday} 기준 2~3주 보유 기간 내 실적발표 포함 여부를 따져 '발표 전날 전량 청산한다' 또는 '발표일 전까지 스윙 보유한다' 중 하나로 명확히 지시)
 """
 
             candidate_models = [
@@ -366,15 +366,34 @@ if run_btn:
                 time.sleep(1)
 
             st.divider()
-            st.subheader(f"🤖 {ticker} 2~3주 스윙 AI 매매 리포트")
+            st.subheader(f"🤖 {ticker} 2~3주 스윙 확정 전략표")
             if report_text:
                 st.markdown(report_text)
             else:
-                st.warning("AI 서버 연결에 실패하여 자체 퀀트 엔진 결과를 표시합니다.")
-                st.error(f"🔍 연결 실패 원인: {last_error}")
-                buy_zone = min(current_price, lower_band) * 0.99 if band_pos < 30 else (ma20_line + lower_band) / 2
+                st.warning("AI 서버 일시 지연으로 퀀트 확정 수치 엔진 결과를 출력합니다.")
+                if band_pos <= 25 and current_rsi <= 35:
+                    action_call = "지정가 눌림목 대기 (과매도 반등 노림)"
+                    entry_p = round(min(current_price, lower_band * 1.01), 2)
+                elif band_pos <= 60 and current_price >= ma20_line:
+                    action_call = "즉시 시장가 진입 (20일선 지지 상승 추세)"
+                    entry_p = round(current_price, 2)
+                else:
+                    action_call = "진입 금지(회피) (단기 과열 또는 하락 추세 구간)"
+                    entry_p = round((ma20_line + lower_band) / 2, 2)
+
+                target_1 = round(max(ma20_line, entry_p * 1.06), 2)
+                target_2 = round(max(upper_band * 0.98, entry_p * 1.12), 2)
+                stop_p = round(min(lower_band * 0.97, entry_p * 0.94), 2)
+                gain_pct = ((target_2 - entry_p) / entry_p) * 100
+                loss_pct = ((entry_p - stop_p) / entry_p) * 100
+                rr_ratio = round(gain_pct / loss_pct, 1) if loss_pct > 0 else 0
+
                 st.markdown(f"""
-                * **밴드 및 RSI 진단:** 현재 주가는 밴드 하단 대비 **{band_pos:.1f}%** 위치에 있으며, 14일 RSI는 **{current_rsi:.1f}**입니다.
-                * **EPS 추이 및 발표일:** {eps_trend_summary} (📅 실적발표: **{earnings_date_str} / {earnings_dday}**, 월가 목표가 **${target_mean}**)
-                * **권장 스윙 타점:** 분할 매수 검토 **${buy_zone:.2f}** 부근 / 1차 목표가 **${ma20_line:.2f}** / 손절 라인 **${min(current_price, lower_band) * 0.95:.2f}**
-                """)
+### 🎯 최종 행동 지침: {action_call}
+* **진입가:** ${entry_p:.2f}
+* **1차 목표가 (50% 익절):** ${target_1:.2f} (+{((target_1 - entry_p) / entry_p) * 100:.1f}%)
+* **2차 목표가 (전량 익절):** ${target_2:.2f} (+{gain_pct:.1f}%)
+* **절대 손절가:** ${stop_p:.2f} (-{loss_pct:.1f}% / 종가 이탈 시 즉시 손절)
+* **손익비:** 1 : {rr_ratio}
+* **실적발표 일정:** {earnings_date_str} ({earnings_dday}) — 발표 직전 변동성 회피를 위해 발표일 전날 장 마감 전 청산한다.
+""")

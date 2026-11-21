@@ -4,3 +4,4 @@ mplfinance
 pillow
 google-genai
 six
+scikit-learn

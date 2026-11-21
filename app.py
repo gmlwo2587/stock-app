@@ -19,20 +19,23 @@ try:
 except ImportError:
     pass
 
-import streamlit as st
+import numpy as np
 import pandas as pd
+import streamlit as st
 import yfinance as yf
 import mplfinance as mpf
 import matplotlib.pyplot as plt
 from PIL import Image
 from google import genai
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.preprocessing import StandardScaler
 
 # 1. 제미나이 API 키 설정
 API_KEY = "AQ.Ab8RN6K-H5QtYUZjmhQYMix1By598gclgzdeZVO8-bRQ_vxeug"
 
 st.set_page_config(page_title="AI 단기 스윙 주식 분석기", layout="wide")
-st.title("📈 2~3주 단기 스윙 AI 주식 분석기")
-st.write("미국 주식 티커를 입력하면 볼린저 밴드 차트, RSI, 5년 EPS 추이, 실적발표일, 공포지수(VIX)를 종합해 매매 타점을 분석합니다.")
+st.title("📈 2~3주 단기 스윙 AI 주식 분석기 (ML 승률 + 제미나이 결합)")
+st.write("과거 5년 차트 패턴을 머신러닝으로 실시간 학습해 승률을 계산하고, 실적(EPS)·발표일·VIX를 결합해 확정 타점을 제시합니다.")
 
 col_input, col_btn = st.columns([3, 1])
 with col_input:
@@ -98,7 +101,6 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     hist_labels = []
     hist_values = []
 
-    # 1. 과거 최대 5개년 연간 EPS 추출
     try:
         inc = stock_obj.income_stmt
         if inc is not None and not inc.empty:
@@ -108,8 +110,7 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
                     eps_row = inc.loc[row_name].dropna()
                     break
             if eps_row is not None and not eps_row.empty:
-                eps_row = eps_row.sort_index()  # 과거 -> 최신 순 정렬
-                eps_row = eps_row.tail(5)
+                eps_row = eps_row.sort_index().tail(5)
                 for dt_idx, val in eps_row.items():
                     yr_str = str(pd.to_datetime(dt_idx).year)
                     hist_labels.append(yr_str)
@@ -117,14 +118,12 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     except Exception:
         pass
 
-    # 연간 재무제표가 비어있을 경우 Trailing EPS로 보완
     if not hist_values:
         t_eps = info_dict.get("trailingEps")
         if isinstance(t_eps, (int, float)):
             hist_labels.append(f"{datetime.now().year - 1}(TTM)")
             hist_values.append(float(t_eps))
 
-    # 2. 향후 예상 EPS (올해 예상 0y, 내년 예상 +1y) 추출
     est_labels = []
     est_values = []
     base_year = int(hist_labels[-1][:4]) if hist_labels and hist_labels[-1][:4].isdigit() else datetime.now().year
@@ -141,7 +140,6 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     except Exception:
         pass
 
-    # earnings_estimate가 없을 경우 stock.info의 예상치로 보완
     if not est_values:
         cur_yr_eps = info_dict.get("epsCurrentYear")
         fwd_eps = info_dict.get("forwardEps") or info_dict.get("epsForward")
@@ -159,7 +157,6 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     if not all_values:
         return None, "EPS 데이터 없음"
 
-    # 3. 그래프 그리기 (한글 깨짐 방지를 위해 차트 내부 라벨은 영문/숫자 표기)
     eps_filename = f"{ticker_symbol}_eps_chart.png"
     fig, ax = plt.subplots(figsize=(8, 4.8), dpi=130)
 
@@ -172,14 +169,11 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
         ax.bar(x_est, est_values, width=0.52, color="#F59E0B", edgecolor="#B45309",
                hatch="//", label="Expected EPS (Est.)")
 
-    # 추세 연결선
     ax.plot(range(len(all_values)), all_values, color="#1E293B", marker="o", linewidth=1.6, markersize=5)
 
-    # 0 기준선 (적자 연도가 있을 경우 대비)
     if min(all_values) < 0:
         ax.axhline(0, color="#DC2626", linestyle="--", linewidth=1)
 
-    # 막대 위/아래에 정확한 EPS 수치 표시
     y_span = max(all_values) - min(all_values) if max(all_values) != min(all_values) else abs(max(all_values)) or 1.0
     offset = y_span * 0.04
     for idx, val in enumerate(all_values):
@@ -203,15 +197,189 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     return eps_filename, " -> ".join(summary_parts)
 
 
+def run_ml_swing_model(df_5y, vix_5y=None):
+    """
+    과거 5년 차트·지표·VIX 패턴을 실시간 머신러닝(RandomForest)으로 학습해
+    향후 15거래일(3주) 스윙 승률(+5% 익절 우선 도달 확률) 및 유사 패턴 10회 성적 계산
+    """
+    data = df_5y.copy()
+    data.index = pd.to_datetime(data.index).tz_localize(None).normalize()
+
+    # 1. 기술적 패턴 피처 생성
+    data["MA20"] = data["Close"].rolling(20).mean()
+    data["MA60"] = data["Close"].rolling(60).mean()
+    data["Std20"] = data["Close"].rolling(20).std()
+    data["Upper"] = data["MA20"] + (data["Std20"] * 2)
+    data["Lower"] = data["MA20"] - (data["Std20"] * 2)
+
+    band_range = (data["Upper"] - data["Lower"]).replace(0, np.nan)
+    data["Band_Pos"] = (data["Close"] - data["Lower"]) / band_range * 100
+    data["Band_Width"] = band_range / data["MA20"].replace(0, np.nan) * 100
+
+    delta = data["Close"].diff()
+    gain = delta.where(delta > 0, 0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    data["RSI"] = 100 - (100 / (1 + rs))
+
+    data["MA20_Disp"] = (data["Close"] / data["MA20"] - 1) * 100
+    data["MA60_Disp"] = (data["Close"] / data["MA60"] - 1) * 100
+
+    vol_ma20 = data["Volume"].rolling(20).mean().replace(0, np.nan)
+    data["Vol_Ratio"] = data["Volume"] / vol_ma20
+    data["Ret_5d"] = data["Close"].pct_change(5) * 100
+    data["Ret_10d"] = data["Close"].pct_change(10) * 100
+
+    feature_cols = [
+        "Band_Pos", "Band_Width", "RSI",
+        "MA20_Disp", "MA60_Disp", "Vol_Ratio",
+        "Ret_5d", "Ret_10d"
+    ]
+    feature_kr_map = {
+        "Band_Pos": "볼린저밴드 위치(%B)",
+        "Band_Width": "변동성(밴드폭)",
+        "RSI": "14일 RSI",
+        "MA20_Disp": "20일선 이격도",
+        "MA60_Disp": "60일선 이격도",
+        "Vol_Ratio": "거래량 급증 비율",
+        "Ret_5d": "최근 5일 등락률",
+        "Ret_10d": "최근 10일 등락률",
+        "VIX": "시장 공포지수(VIX)"
+    }
+
+    # VIX 과거 5년 데이터 병합
+    if vix_5y is not None and not vix_5y.empty:
+        vix_series = vix_5y["Close"].copy()
+        vix_series.index = pd.to_datetime(vix_series.index).tz_localize(None).normalize()
+        vix_series = vix_series[~vix_series.index.duplicated(keep="last")]
+        data["VIX"] = vix_series.reindex(data.index).ffill().bfill()
+        if data["VIX"].notna().sum() > 100:
+            feature_cols.append("VIX")
+
+    # 2. 트리플 배리어 스윙 정답지 생성 (15거래일 내 +5% 익절 우선 vs -5% 손절 우선)
+    horizon = 15
+    closes = data["Close"].values
+    highs = data["High"].values
+    lows = data["Low"].values
+    n = len(data)
+
+    targets = np.full(n, np.nan)
+    future_rets = np.full(n, np.nan)
+
+    for i in range(n - horizon):
+        entry = closes[i]
+        tp_price = entry * 1.05
+        sl_price = entry * 0.95
+        win_flag = None
+
+        for j in range(i + 1, i + horizon + 1):
+            if lows[j] <= sl_price:
+                win_flag = 0
+                break
+            if highs[j] >= tp_price:
+                win_flag = 1
+                break
+
+        if win_flag is None:
+            win_flag = 1 if closes[i + horizon] > entry else 0
+
+        targets[i] = win_flag
+        future_rets[i] = (closes[i + horizon] / entry - 1) * 100
+
+    data["Target"] = targets
+    data["Future_Ret15"] = future_rets
+
+    # 오늘(최신) 데이터 추출
+    latest_row = data[feature_cols].dropna().tail(1)
+    train_df = data.dropna(subset=feature_cols + ["Target"]).copy()
+
+    if latest_row.empty or len(train_df) < 120 or train_df["Target"].nunique() < 2:
+        return None
+
+    X_all = train_df[feature_cols].values
+    y_all = train_df["Target"].astype(int).values
+    X_latest = latest_row.values
+
+    # 3. 시계열 검증 정확도 계산 (앞 80% 학습 -> 최근 20% 검증)
+    split_idx = int(len(X_all) * 0.8)
+    val_model = RandomForestClassifier(
+        n_estimators=150, max_depth=5, min_samples_leaf=10, random_state=42
+    )
+    val_model.fit(X_all[:split_idx], y_all[:split_idx])
+    val_acc = val_model.score(X_all[split_idx:], y_all[split_idx:]) * 100
+
+    # 4. 전체 5년 최신 데이터로 최종 재학습 후 오늘 패턴 승률 예측
+    final_model = RandomForestClassifier(
+        n_estimators=200, max_depth=5, min_samples_leaf=10, random_state=42
+    )
+    final_model.fit(X_all, y_all)
+    win_prob = float(final_model.predict_proba(X_latest)[0][1]) * 100
+
+    # 핵심 영향 지표 Top 3 추출
+    importances = final_model.feature_importances_
+    top_idx = np.argsort(importances)[::-1][:3]
+    top_factors = [
+        f"{feature_kr_map.get(feature_cols[idx], feature_cols[idx])}({importances[idx]*100:.0f}%)"
+        for idx in top_idx
+    ]
+
+    # 5. 과거 가장 유사했던 차트 패턴 10회 매칭 (최소 15거래일 간격 유지)
+    scaler = StandardScaler()
+    X_scaled = scaler.fit_transform(X_all)
+    latest_scaled = scaler.transform(X_latest)
+    distances = np.linalg.norm(X_scaled - latest_scaled, axis=1)
+    sorted_indices = np.argsort(distances)
+
+    selected_positions = []
+    for pos in sorted_indices:
+        if all(abs(pos - prev_pos) >= 15 for prev_pos in selected_positions):
+            selected_positions.append(pos)
+            if len(selected_positions) == 10:
+                break
+
+    sim_df = train_df.iloc[selected_positions]
+    sim_wins = int(sim_df["Target"].sum())
+    sim_total = len(sim_df)
+    sim_win_rate = (sim_wins / sim_total) * 100 if sim_total > 0 else 0.0
+    sim_avg_ret = float(sim_df["Future_Ret15"].mean()) if sim_total > 0 else 0.0
+
+    # 유사 패턴 상세 표 생성
+    sim_records = []
+    for dt_idx, row in sim_df.iterrows():
+        sim_records.append({
+            "과거 날짜": dt_idx.strftime("%Y-%m-%d"),
+            "당시 주가": f"${row['Close']:.2f}",
+            "밴드(%B)": f"{row['Band_Pos']:.1f}%",
+            "RSI": f"{row['RSI']:.1f}",
+            "3주 후 수익률": f"{row['Future_Ret15']:+.1f}%",
+            "스윙 결과": "✅ 성공(+5% 우선)" if row["Target"] == 1 else "❌ 실패"
+        })
+
+    return {
+        "win_prob": win_prob,
+        "val_acc": val_acc,
+        "train_samples": len(train_df),
+        "sim_wins": sim_wins,
+        "sim_total": sim_total,
+        "sim_win_rate": sim_win_rate,
+        "sim_avg_ret": sim_avg_ret,
+        "top_factors": ", ".join(top_factors),
+        "sim_table": pd.DataFrame(sim_records)
+    }
+
+
 if run_btn:
     ticker = ticker_input.strip().upper()
-    with st.spinner(f"[{ticker}] 주가 차트, 5년 EPS 추이, 실적발표일, 시장 심리를 분석 중입니다..."):
+    with st.spinner(f"[{ticker}] 과거 5년 패턴 머신러닝 학습 + EPS·실적발표일·VIX 종합 분석 중..."):
         stock = yf.Ticker(ticker)
-        df = stock.history(period="6mo")
+        df_5y = stock.history(period="5y")
 
-        if df.empty:
-            st.error(f"'{ticker}' 데이터를 찾을 수 없습니다. 티커를 확인해 주세요.")
+        if df_5y.empty or len(df_5y) < 30:
+            st.error(f"'{ticker}' 데이터를 찾을 수 없거나 상장 기간이 너무 짧습니다. 티커를 확인해 주세요.")
         else:
+            # 차트용 최근 6개월(약 126거래일) 데이터 분리
+            df = df_5y.tail(126).copy()
+
             # 볼린저 밴드 및 14일 RSI 계산
             df['MA20'] = df['Close'].rolling(window=20).mean()
             df['Std'] = df['Close'].rolling(window=20).std()
@@ -221,7 +389,7 @@ if run_btn:
             delta = df['Close'].diff()
             gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
             loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-            rs = gain / loss
+            rs = gain / loss.replace(0, np.nan)
             df['RSI'] = 100 - (100 / (1 + rs))
 
             current_price = float(df['Close'].iloc[-1])
@@ -241,10 +409,11 @@ if run_btn:
             target_mean = info.get('targetMeanPrice', '정보 없음')
             earnings_date_str, earnings_dday = get_earnings_date_info(stock, info)
 
-            # 공포지수(VIX) 수집
+            # 공포지수(VIX) 5년치 수집 (머신러닝 학습 + 현재 심리 표시 동시 활용)
+            vix_5y = None
             try:
-                vix_df = yf.Ticker("^VIX").history(period="5d")
-                current_vix = float(vix_df['Close'].iloc[-1])
+                vix_5y = yf.Ticker("^VIX").history(period="5y")
+                current_vix = float(vix_5y['Close'].iloc[-1])
                 if current_vix < 15:
                     market_mood = f"{current_vix:.2f} (낙관/탐욕)"
                 elif current_vix < 22:
@@ -254,16 +423,33 @@ if run_btn:
             except Exception:
                 market_mood = "확인 불가"
 
-            # 상단 핵심 지표 요약 표시 (2줄 구성으로 모바일에서도 깔끔하게 표시)
-            m1, m2, m3 = st.columns(3)
+            # 머신러닝 5년 패턴 실시간 학습 실행
+            ml_res = run_ml_swing_model(df_5y, vix_5y)
+
+            # 상단 핵심 지표 요약 카드
+            m1, m2, m3, m4 = st.columns(4)
             m1.metric("현재 주가", f"${current_price:.2f}")
             m2.metric("밴드 내 위치(%B)", f"{band_pos:.1f}%")
             m3.metric("14일 RSI", f"{current_rsi:.1f}")
+            if ml_res:
+                ml_tag = "강력 우위" if ml_res["win_prob"] >= 60 else ("중립 구간" if ml_res["win_prob"] >= 45 else "승률 열위")
+                m4.metric("🧠 ML 3주 스윙 승률", f"{ml_res['win_prob']:.1f}%", delta=ml_tag, delta_color="off")
+            else:
+                m4.metric("🧠 ML 3주 스윙 승률", "데이터 부족")
 
-            m4, m5, m6 = st.columns(3)
-            m4.metric("예상 EPS (Forward)", f"{forward_eps}")
-            m5.metric("시장 공포지수(VIX)", market_mood)
-            m6.metric("📅 다음 실적발표일", earnings_date_str, delta=earnings_dday, delta_color="off")
+            m5, m6, m7, m8 = st.columns(4)
+            m5.metric("예상 EPS (Forward)", f"{forward_eps}")
+            m6.metric("시장 공포지수(VIX)", market_mood)
+            m7.metric("📅 다음 실적발표일", earnings_date_str, delta=earnings_dday, delta_color="off")
+            if ml_res:
+                m8.metric(
+                    "📊 과거 유사패턴 10회",
+                    f"{ml_res['sim_wins']}승 {ml_res['sim_total'] - ml_res['sim_wins']}패 ({ml_res['sim_win_rate']:.0f}%)",
+                    delta=f"평균 {ml_res['sim_avg_ret']:+.1f}%",
+                    delta_color="off"
+                )
+            else:
+                m8.metric("📊 과거 유사패턴", "계산 불가")
 
             # 볼린저 밴드 차트 생성
             chart_filename = f"{ticker}_chart.png"
@@ -279,7 +465,7 @@ if run_btn:
             # 5년 EPS 및 향후 예상 EPS 그래프 생성
             eps_chart_filename, eps_trend_summary = build_eps_chart(stock, info, ticker)
 
-            # 2개 차트를 나란히 배치
+            # 2개 차트 배치
             chart_col1, chart_col2 = st.columns(2)
             with chart_col1:
                 st.subheader(f"📊 {ticker} 볼린저 밴드 일봉 차트")
@@ -294,34 +480,73 @@ if run_btn:
                 else:
                     st.info("해당 종목의 과거 5년 EPS 상세 데이터를 불러올 수 없습니다.")
 
-            # AI 스윙 분석 요청
+            # 머신러닝 과거 유사 패턴 검증 결과 표시
+            if ml_res:
+                with st.expander(f"🧠 머신러닝 5년 학습 상세 결과 보기 (학습 표본 {ml_res['train_samples']}일 / 최근 검증 정확도 {ml_res['val_acc']:.1f}%)", expanded=True):
+                    st.write(
+                        f"**핵심 판단 기준 Top 3:** {ml_res['top_factors']}  |  "
+                        f"**ML 예상 스윙 승률:** **{ml_res['win_prob']:.1f}%**  |  "
+                        f"**유사 차트 10회 평균 3주 수익률:** **{ml_res['sim_avg_ret']:+.1f}%**"
+                    )
+                    st.dataframe(ml_res["sim_table"], use_container_width=True, hide_index=True)
+
+                ml_prompt_block = f"""
+[4. 머신러닝 5년 차트 패턴 실시간 학습 결과 (가장 중요한 확률 지표)]
+- 과거 {ml_res['train_samples']}거래일 패턴 학습 기반 3주 스윙(+5% 익절 vs -5% 손절) 예상 승률: {ml_res['win_prob']:.1f}%
+- 최근 장세 백테스트 검증 정확도: {ml_res['val_acc']:.1f}%
+- 과거 가장 유사했던 차트 패턴 {ml_res['sim_total']}회 실제 성적: {ml_res['sim_wins']}승 {ml_res['sim_total'] - ml_res['sim_wins']}패 (승률 {ml_res['sim_win_rate']:.1f}%, 3주 평균 수익률 {ml_res['sim_avg_ret']:+.1f}%)
+- 이 종목의 승패를 가르는 핵심 변수 Top 3: {ml_res['top_factors']}
+"""
+            else:
+                ml_prompt_block = "\n[4. 머신러닝 학습 결과]\n- 상장 기간 부족으로 머신러닝 패턴 통계 미산출 (기술적 지표 및 실적 중심으로 판단할 것)\n"
+
+            # AI 스윙 분석 요청 (머신러닝 승률 + 제미나이 펀더멘털/이벤트 결합)
             client = genai.Client(api_key=API_KEY)
             chart_image = Image.open(chart_filename)
 
             prompt = f"""
-너는 2~3주 보유를 원칙으로 하는 주식 단기 스윙 트레이딩 전문가야.
-{ticker}의 기술적 지표, 5년 EPS 추이와 향후 예상 EPS, 다음 실적발표일, 시장 심리(VIX)를 종합해 매매 전략을 분석해 줘.
+너는 머신러닝 퀀트 확률 모델과 펀더멘털·시장심리를 결합해 2~3주 단기 스윙을 결정하는 실전 트레이더다.
+나와 지인들만 보는 실전 매매 기준표이므로 애매모호한 표현을 완전히 배제하고 확실한 숫자와 단정적인 행동 지침만 제시해라.
 
+[절대 규칙 - 어길 시 실격]
+1. "~할 수 있습니다", "~로 보입니다", "상황에 따라 다릅니다", "신중한 접근이 필요합니다", "개인 판단에 맡깁니다" 같은 회피성·추측성 문장을 절대 쓰지 마라. 모든 문장은 "~이다", "~한다", "~에서 매수하고 ~에서 손절한다"로 단정 지어 끝내라.
+2. 머신러닝 예상 승률과 과거 유사 패턴 10회 성적을 반드시 최종 결론의 핵심 근거로 반영해라. 승률이 50% 미만이거나 유사 패턴 평균 수익률이 마이너스이면 절대 '즉시 시장가 진입'을 주지 말고 '지정가 눌림목 대기' 또는 '진입 금지(회피)'로 잘라 말해라.
+3. 가격을 두루뭉술한 범위로 뭉개지 말고 정확한 단일 달러 가격($000.00)으로 지정해라.
+4. 진입가 대비 1차·2차 목표가 수익률(+%)과 손절가 손실률(-%), 손익비(Risk:Reward = 1 : X.X)를 반드시 계산해서 적어라.
+
+[분석 대상 데이터: {ticker}]
 [1. 기술적 지표 및 최근 추세]
-- 현재 주가: ${current_price:.2f} (최근 5거래일 종가 흐름: {recent_trend_str})
-- 볼린저 밴드 상단: ${upper_band:.2f} / 중심선(20일선): ${ma20_line:.2f} / 하단: ${lower_band:.2f}
-- 밴드 내 위치(%B): {band_pos:.1f}% (0%=하단, 50%=중심선, 100%=상단)
-- 14일 RSI: {current_rsi:.1f}
+- 현재 주가: ${current_price:.2f} (최근 5거래일 종가: {recent_trend_str})
+- 볼린저 밴드: 상단 ${upper_band:.2f} / 중심선(20일선) ${ma20_line:.2f} / 하단 ${lower_band:.2f}
+- 밴드 내 위치(%B): {band_pos:.1f}% / 14일 RSI: {current_rsi:.1f}
 
 [2. 5년 실적(EPS) 추이, 향후 예상치 및 실적발표 일정]
 - 연간 EPS 추이(과거 -> 향후 예상): {eps_trend_summary}
-- 최근 12개월 EPS(Trailing): {trailing_eps} / 향후 예상 EPS(Forward): {forward_eps}
-- 월가 애널리스트 평균 목표주가: ${target_mean}
+- 최근 12개월 EPS: {trailing_eps} / 향후 예상 EPS: {forward_eps} / 월가 평균 목표주가: ${target_mean}
 - 다음 실적발표 예정일: {earnings_date_str} ({earnings_dday})
 
 [3. 시장 공포·탐욕 심리]
 - 현재 시장 상태(VIX): {market_mood}
+{ml_prompt_block}
 
-다음 항목을 포함해서 읽기 쉽게 리포트를 작성해 줘:
-1. 차트 추세 및 볼린저 밴드·RSI 위치 평가
-2. 5년 EPS 성장 추세, 향후 예상 EPS 변화 및 실적발표일({earnings_date_str}, {earnings_dday})에 따른 이벤트 리스크 진단
-3. 현재 시점 매수 적합도 (적극 매수 / 분할 매수 / 관망 / 매도 중 택1 및 근거)
-4. 2~3주 스윙 기준 구체적인 추천 매수가, 목표 익절가(1차/2차), 손절 라인
+아래 양식 그대로 군더더기 없이 작성해라:
+
+### 🎯 최종 행동 지침: [즉시 시장가 진입 / 지정가 눌림목 대기 / 진입 금지(회피)] 중 택1
+* **머신러닝 확률 + 실적/VIX 종합 판정 (3줄 요약):**
+  1. (머신러닝 승률 및 과거 유사 패턴 10회 성적 해석)
+  2. (차트 위치, RSI, VIX 결합 해석)
+  3. (5년 EPS 추세 및 향후 예상 EPS 방향성 판정)
+
+### 💰 2~3주 스윙 확정 타점표
+* **진입가:** $000.00 (현재가 대비 괴리율 0.0%)
+* **1차 목표가 (50% 익절):** $000.00 (진입가 대비 +0.0%)
+* **2차 목표가 (전량 익절):** $000.00 (진입가 대비 +0.0%)
+* **절대 손절가:** $000.00 (진입가 대비 -0.0% / 종가 기준 이탈 시 즉시 손절)
+* **손익비:** 1 : 0.0 (2차 목표가 기준)
+
+### ⚠️ 무효화 조건 및 실적발표({earnings_date_str}, {earnings_dday}) 대응
+* **전략 폐기 조건:** 진입 전이라도 주가가 $000.00을 먼저 깨거나 돌파하면 이 시나리오는 즉시 폐기한다.
+* **실적발표 대응:** ({earnings_dday} 기준 2~3주 보유 기간 내 실적발표 포함 여부를 따져 '발표 전날 전량 청산한다' 또는 '발표일 전까지 스윙 보유한다' 중 하나로 명확히 지시)
 """
 
             candidate_models = [
@@ -366,15 +591,35 @@ if run_btn:
                 time.sleep(1)
 
             st.divider()
-            st.subheader(f"🤖 {ticker} 2~3주 스윙 AI 매매 리포트")
+            st.subheader(f"🤖 {ticker} 2~3주 스윙 확정 전략표 (ML + AI 결합)")
             if report_text:
                 st.markdown(report_text)
             else:
-                st.warning("AI 서버 연결에 실패하여 자체 퀀트 엔진 결과를 표시합니다.")
-                st.error(f"🔍 연결 실패 원인: {last_error}")
-                buy_zone = min(current_price, lower_band) * 0.99 if band_pos < 30 else (ma20_line + lower_band) / 2
+                st.warning("AI 서버 일시 지연으로 머신러닝 + 퀀트 확정 수치 엔진 결과를 출력합니다.")
+                win_prob_val = ml_res["win_prob"] if ml_res else 50.0
+                if win_prob_val >= 58 and band_pos <= 65:
+                    action_call = f"즉시 시장가 진입 (ML 스윙 승률 {win_prob_val:.1f}% 우위 확인)"
+                    entry_p = round(current_price, 2)
+                elif win_prob_val >= 48 and band_pos <= 35:
+                    action_call = f"지정가 눌림목 대기 (과매도 구간 / ML 승률 {win_prob_val:.1f}%)"
+                    entry_p = round(min(current_price, lower_band * 1.01), 2)
+                else:
+                    action_call = f"진입 금지(회피) (ML 승률 {win_prob_val:.1f}% 열위 또는 단기 과열)"
+                    entry_p = round((ma20_line + lower_band) / 2, 2)
+
+                target_1 = round(max(ma20_line, entry_p * 1.06), 2)
+                target_2 = round(max(upper_band * 0.98, entry_p * 1.12), 2)
+                stop_p = round(min(lower_band * 0.97, entry_p * 0.94), 2)
+                gain_pct = ((target_2 - entry_p) / entry_p) * 100
+                loss_pct = ((entry_p - stop_p) / entry_p) * 100
+                rr_ratio = round(gain_pct / loss_pct, 1) if loss_pct > 0 else 0
+
                 st.markdown(f"""
-                * **밴드 및 RSI 진단:** 현재 주가는 밴드 하단 대비 **{band_pos:.1f}%** 위치에 있으며, 14일 RSI는 **{current_rsi:.1f}**입니다.
-                * **EPS 추이 및 발표일:** {eps_trend_summary} (📅 실적발표: **{earnings_date_str} / {earnings_dday}**, 월가 목표가 **${target_mean}**)
-                * **권장 스윙 타점:** 분할 매수 검토 **${buy_zone:.2f}** 부근 / 1차 목표가 **${ma20_line:.2f}** / 손절 라인 **${min(current_price, lower_band) * 0.95:.2f}**
-                """)
+### 🎯 최종 행동 지침: {action_call}
+* **진입가:** ${entry_p:.2f}
+* **1차 목표가 (50% 익절):** ${target_1:.2f} (+{((target_1 - entry_p) / entry_p) * 100:.1f}%)
+* **2차 목표가 (전량 익절):** ${target_2:.2f} (+{gain_pct:.1f}%)
+* **절대 손절가:** ${stop_p:.2f} (-{loss_pct:.1f}% / 종가 이탈 시 즉시 손절)
+* **손익비:** 1 : {rr_ratio}
+* **실적발표 일정:** {earnings_date_str} ({earnings_dday}) — 발표 전날 장 마감 전 전량 청산한다.
+""")

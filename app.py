@@ -1,7 +1,9 @@
 import os
 import sys
+import json
 import time
 import subprocess
+import urllib.request
 from datetime import datetime, timezone
 
 # PC에서 F5 키를 눌렀을 때 자동으로 웹 브라우저를 띄워주는 설정
@@ -30,22 +32,21 @@ from google import genai
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 
-# 1. 제미나이 API 키 및 V2 확정 파라미터 설정
+# 1. 제미나이 API 키 및 스윙 분석 파라미터 설정
 API_KEY = "AQ.Ab8RN6K-H5QtYUZjmhQYMix1By598gclgzdeZVO8-bRQ_vxeug"
-V2_WIN_PROB_THRESHOLD = 55.0   # 백테스트 검증 완료 진입 기준 (55.0% 이상)
-HORIZON_DAYS = 15              # 최대 보유 기간 (15거래일 = 3주)
+HORIZON_DAYS = 15  # 스윙 기준 기간 (15거래일 = 3주)
 
-st.set_page_config(page_title="AI 단기 스윙 주식 분석기 V2 (검증판)", layout="wide")
-st.title("📈 2~3주 단기 스윙 AI 주식 분석기 (V2 확정 엔진)")
-st.write("백테스트 검증 완료 V2 엔진(120일선 +2% 안착 · 20일선 기울기(+) · 18개 지표 ML 55%↑ · +1.6ATR 본절보호 · 120일선 이탈 전액매도)을 적용합니다.")
+st.set_page_config(page_title="AI 단기 스윙 매수·매도 확률 분석기", layout="wide")
+st.title("📈 2~3주 단기 스윙 AI 매수·매도 확률 분석기")
+st.write("V2 5년 머신러닝 패턴 학습 + 120일 추세선 + VIX + CNN 공포탐욕지수를 결합해 현재 자리가 매수 우위인지 매도 우위인지 확률로 판정합니다.")
 
 col_input, col_btn = st.columns([3, 1])
 with col_input:
-    ticker_input = st.text_input("분석할 미국 주식 티커 입력 (예: MU, NVDA, ASML, AMD)", value="MU")
+    ticker_input = st.text_input("분석할 미국 주식 티커 입력 (예: MU, NVDA, ASML, AMD, TSLA)", value="MU")
 with col_btn:
     st.write("")
     st.write("")
-    run_btn = st.button("🚀 V2 AI 스윙 분석 시작", use_container_width=True)
+    run_btn = st.button("🚀 매수·매도 확률 분석 시작", use_container_width=True)
 
 
 def normalize_df(df_raw):
@@ -71,6 +72,65 @@ def calc_wilder_rsi(close_series, period=14):
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.where(avg_loss != 0, 100.0)
+
+
+def classify_cnn_score(score):
+    """CNN 공포탐욕지수 점수(0~100) 한국어 단계 분류"""
+    if score < 25:
+        return "극단적 공포 (Extreme Fear)"
+    elif score < 45:
+        return "공포 (Fear)"
+    elif score <= 55:
+        return "중립 (Neutral)"
+    elif score <= 75:
+        return "탐욕 (Greed)"
+    else:
+        return "극단적 탐욕 (Extreme Greed)"
+
+
+def get_cnn_fear_and_greed():
+    """CNN Fear & Greed Index 실시간 데이터 조회"""
+    url = "https://production.dataviz.cnn.io/index/fearandgreed/graphdata"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://edition.cnn.com/markets/fear-and-greed",
+        "Origin": "https://edition.cnn.com",
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            raw_text = resp.read().decode("utf-8")
+            payload = json.loads(raw_text)
+
+        fg = payload.get("fear_and_greed", {})
+        score = fg.get("score")
+        if score is None:
+            return None
+
+        score_val = float(score)
+        prev_close = fg.get("previous_close")
+        prev_1w = fg.get("previous_1_week")
+        prev_1m = fg.get("previous_1_month")
+
+        diff_1d = score_val - float(prev_close) if prev_close is not None else None
+        diff_1w = score_val - float(prev_1w) if prev_1w is not None else None
+
+        return {
+            "score": score_val,
+            "label_kr": classify_cnn_score(score_val),
+            "prev_close": float(prev_close) if prev_close is not None else None,
+            "prev_1w": float(prev_1w) if prev_1w is not None else None,
+            "prev_1m": float(prev_1m) if prev_1m is not None else None,
+            "diff_1d": diff_1d,
+            "diff_1w": diff_1w,
+        }
+    except Exception:
+        return None
 
 
 def get_earnings_date_info(stock_obj, info_dict):
@@ -224,14 +284,11 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
     return eps_filename, " -> ".join(summary_parts)
 
 
-def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_diff_days=None):
+def run_v2_directional_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, cnn_fg=None, earnings_diff_days=None):
     """
-    백테스트 종합 1위(+167.3%) V2 엔진:
-    - 18개 핵심 변수 (120일선 이격도, 3일 RSI/밴드 궤적, 20일선 기울기, MFI, ADX, 주봉, QQQ 상대강도, VIX)
-    - 순수 ATR 파동 정답지(+2.0 ATR 익절 vs -1.5 ATR 손절, 15거래일) 학습
-    - 최근 데이터 최대 3배 가중치(Time-Decay) & 어닝 직전 3거래일 제외
-    - 실전 진입 게이트: Close > MA120*1.02 & MA20_Slope5 > 0 & VIX < 28 & ML 승률 >= 55% & 어닝 비직전
-    - 실전 청산 규칙: 목표익절(+2.0 ATR) / 초기손절(-1.5 ATR) / +1.6 ATR 도달 시 본절(+0.15%) 이동 / 종가 120일선 이탈 매도
+    V2 5년 머신러닝 패턴 학습 + CNN 공포탐욕지수 + VIX + 120일선 위치 결합
+    -> 120일선 하회 / VIX 28 이상 무조건 차단 제거
+    -> 현재 자리의 '매수(상승) 확률 % vs 매도(하락) 확률 %' 직접 산출
     """
     data = normalize_df(df_5y)
 
@@ -298,7 +355,6 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
     data["W_MA20_Disp"] = ((weekly / w_ma20 - 1.0) * 100.0).reindex(data.index, method="ffill")
     data["W_RSI14"] = calc_wilder_rsi(weekly, 14).reindex(data.index, method="ffill")
 
-    # V2 확정 18개 피처 구성
     feature_cols = [
         "Band_Pos", "Band_Pos_Chg2", "Band_Width",
         "RSI", "RSI_Chg1", "RSI_Chg2", "RSI_Bounce5",
@@ -342,7 +398,7 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
         if data["VIX"].notna().sum() > 100:
             feature_cols.append("VIX")
 
-    # 5. 순수 ATR 파동 정답지 생성 (+2.0 ATR 익절 vs -1.5 ATR 손절, 15거래일)
+    # 5. 순수 ATR 파동 정답지 생성 (+2.0 ATR 상승 우선 vs -1.5 ATR 하락 우선, 15거래일)
     closes = data["Close"].values
     highs = data["High"].values
     lows = data["Low"].values
@@ -407,7 +463,7 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
     y_all = train_df["Target"].astype(int).values
     X_latest = latest_valid[feature_cols].values
 
-    # 7. 시계열 검증 정확도 및 V2 기준선(55%↑) 실제 승률 계산
+    # 7. 시계열 검증 정확도 계산
     split_idx = int(len(X_all) * 0.8)
     w_train = np.exp(np.linspace(0.0, np.log(3.0), split_idx))
     val_model = RandomForestClassifier(
@@ -418,7 +474,7 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
     y_val = y_all[split_idx:]
     val_acc = float(((val_probs >= 0.5).astype(int) == y_val).mean()) * 100.0
 
-    hc_mask = val_probs >= (V2_WIN_PROB_THRESHOLD / 100.0)
+    hc_mask = val_probs >= 0.55
     hc_count = int(hc_mask.sum())
     hc_win_rate = float(y_val[hc_mask].mean() * 100.0) if hc_count > 0 else None
 
@@ -428,7 +484,7 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
         n_estimators=200, max_depth=5, min_samples_leaf=12, random_state=42
     )
     final_model.fit(X_all, y_all, sample_weight=w_all)
-    win_prob = float(final_model.predict_proba(X_latest)[0][1]) * 100.0
+    ml_buy_prob = float(final_model.predict_proba(X_latest)[0][1]) * 100.0
 
     importances = final_model.feature_importances_
     top_idx = np.argsort(importances)[::-1][:3]
@@ -466,45 +522,87 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
             "RSI 3일 흐름": f"{row['RSI_2d']:.0f}→{row['RSI_1d']:.0f}→{row['RSI']:.0f}",
             "MFI / ADX": f"{row['MFI14']:.0f} / {row['ADX14']:.0f}",
             "3주 후 수익률": f"{row['Future_Ret15']:+.1f}%",
-            "ATR 스윙 결과": "✅ 성공(+2ATR)" if row["Target"] == 1 else "❌ 실패"
+            "파동 결과": "🟢 상승(+2ATR)" if row["Target"] == 1 else "🔴 하락(-1.5ATR)"
         })
 
-    # 10. 최신 V2 실전 진입 게이트 및 타점 계산
+    # 10. 종합 매수 확률 vs 매도(하락) 확률 산출 (120일선 하회 / VIX 28 이상 무조건 차단 없음)
     cur = latest_valid.iloc[0]
     cur_close = float(cur["Close"])
+    cur_rsi = float(cur["RSI"])
+    cur_bp = float(cur["Band_Pos"])
     ma120_val = float(cur["MA120"]) if pd.notna(cur["MA120"]) else np.nan
-    ma120_entry_min = ma120_val * 1.02 if pd.notna(ma120_val) else np.nan
     ma120_disp_val = float(cur["MA120_Disp"]) if pd.notna(cur["MA120_Disp"]) else 0.0
     ma20_slope_val = float(cur["MA20_Slope5"])
     vix_val = float(cur["VIX"]) if "VIX" in cur and pd.notna(cur["VIX"]) else 20.0
     atr_val = float(cur["ATR14"])
 
-    cond_ma120 = pd.notna(ma120_entry_min) and (cur_close > ma120_entry_min)
-    cond_ma20_slope = ma20_slope_val > 0.0
-    cond_ml_prob = win_prob >= V2_WIN_PROB_THRESHOLD
-    cond_vix = vix_val < 28.0
-    cond_no_earnings = not (earnings_diff_days is not None and 0 <= earnings_diff_days <= 4)
+    is_above_ma120 = pd.notna(ma120_val) and (cur_close >= ma120_val)
+    regime_text = (
+        f"120일선(${ma120_val:.2f}) 위 상승 추세 구간 ({ma120_disp_val:+.1f}%)"
+        if is_above_ma120
+        else (
+            f"120일선(${ma120_val:.2f}) 아래 조정·하락 구간 ({ma120_disp_val:+.1f}%)"
+            if pd.notna(ma120_val)
+            else "120일선 데이터 부족"
+        )
+    )
 
-    fail_reasons = []
-    if not cond_ma120:
-        if pd.notna(ma120_val) and cur_close < ma120_val:
-            fail_reasons.append(f"120일선(${ma120_val:.2f}) 하회 중 (보유 시 전액 매도 구간)")
-        elif pd.notna(ma120_entry_min):
-            fail_reasons.append(f"120일선 +2% 안착선(${ma120_entry_min:.2f}) 미달")
+    # CNN 공포탐욕지수 + VIX + 과매도/과열 결합 심리 보정 (±5%p 이내 투명 보정)
+    sentiment_adj = 0.0
+    sentiment_notes = []
+    cnn_score = cnn_fg["score"] if cnn_fg else None
+    is_oversold = (cur_rsi <= 35.0) or (cur_bp <= 20.0)
+    is_overbought = (cur_rsi >= 70.0) or (cur_bp >= 85.0)
+
+    if cnn_score is not None:
+        if cnn_score <= 25.0 and is_oversold:
+            sentiment_adj += 3.5
+            sentiment_notes.append(f"CNN 극단적 공포({cnn_score:.0f}점) + 과매도 겹침(역발상 반등 우위 +3.5%p)")
+        elif cnn_score < 45.0 and is_oversold:
+            sentiment_adj += 2.0
+            sentiment_notes.append(f"CNN 공포 구간({cnn_score:.0f}점) + 과매도 반등 여력(+2.0%p)")
+        elif cnn_score >= 75.0 and is_overbought:
+            sentiment_adj -= 3.5
+            sentiment_notes.append(f"CNN 극단적 탐욕({cnn_score:.0f}점) + 단기 과열(차익 매도 압력 -3.5%p)")
+        elif cnn_score > 60.0 and is_overbought:
+            sentiment_adj -= 2.0
+            sentiment_notes.append(f"CNN 탐욕 구간({cnn_score:.0f}점) + 상단 과열(-2.0%p)")
         else:
-            fail_reasons.append("120일선 데이터 부족")
-    if not cond_ma20_slope:
-        fail_reasons.append(f"20일선 기울기 하락세({ma20_slope_val:+.2f}%)")
-    if not cond_ml_prob:
-        fail_reasons.append(f"V2 ML 승률({win_prob:.1f}%)이 기준치({V2_WIN_PROB_THRESHOLD:.0f}%) 미만")
-    if not cond_vix:
-        fail_reasons.append(f"시장 공포지수 VIX({vix_val:.1f}) 28 이상 위험 구간")
-    if not cond_no_earnings:
-        fail_reasons.append(f"실적발표 임박(D-{earnings_diff_days}) 어닝 갭 회피 구간")
+            sentiment_notes.append(f"CNN 공포탐욕지수 {cnn_score:.0f}점({cnn_fg['label_kr']})")
 
-    v2_pass = len(fail_reasons) == 0
+    if vix_val >= 28.0:
+        if is_oversold:
+            sentiment_adj += 1.5
+            sentiment_notes.append(f"VIX 급등({vix_val:.1f}) 속 투매 과매도(단기 반등 탄력 +1.5%p)")
+        else:
+            sentiment_adj -= 1.5
+            sentiment_notes.append(f"VIX 고변동성({vix_val:.1f}) 하방 압력 주의(-1.5%p)")
 
-    # V2 확정 가격 라인
+    if earnings_diff_days is not None and 0 <= earnings_diff_days <= 4:
+        sentiment_adj -= 2.5
+        sentiment_notes.append(f"실적발표 D-{earnings_diff_days} 임박 변동성 경계(-2.5%p)")
+
+    buy_prob = float(np.clip(ml_buy_prob + sentiment_adj, 5.0, 95.0))
+    sell_prob = 100.0 - buy_prob
+
+    if buy_prob >= 60.0:
+        direction_verdict = "강력 매수 우위 (상승 확률 우세)"
+        direction_side = "BUY"
+    elif buy_prob >= 53.0:
+        direction_verdict = "매수 우위 (상승 확률이 더 높음)"
+        direction_side = "BUY"
+    elif sell_prob >= 60.0:
+        direction_verdict = "강력 매도 우위 (하락 확률 우세)"
+        direction_side = "SELL"
+    elif sell_prob >= 53.0:
+        direction_verdict = "매도 우위 (하락 확률이 더 높음)"
+        direction_side = "SELL"
+    else:
+        higher_side = "매수 쪽 근소 우위" if buy_prob >= sell_prob else "매도 쪽 근소 우위"
+        direction_verdict = f"중립 접전 ({higher_side})"
+        direction_side = "NEUTRAL"
+
+    # 양방향 실전 가격 라인 계산
     tp1_price = cur_close + (atr_val * 1.2)
     be_trigger_price = cur_close + (atr_val * 1.6)
     be_stop_price = cur_close * 1.0015
@@ -517,12 +615,15 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
     sl_pct = (sl_price / cur_close - 1.0) * 100.0
 
     result_dict = {
-        "v2_pass": v2_pass,
-        "fail_reasons": fail_reasons,
-        "cond_ma120": cond_ma120,
-        "cond_ma20_slope": cond_ma20_slope,
-        "cond_ml_prob": cond_ml_prob,
-        "win_prob": win_prob,
+        "ml_buy_prob": ml_buy_prob,
+        "sentiment_adj": sentiment_adj,
+        "sentiment_notes": " / ".join(sentiment_notes) if sentiment_notes else "특이 심리 보정 없음",
+        "buy_prob": buy_prob,
+        "sell_prob": sell_prob,
+        "direction_verdict": direction_verdict,
+        "direction_side": direction_side,
+        "is_above_ma120": is_above_ma120,
+        "regime_text": regime_text,
         "val_acc": val_acc,
         "hc_win_rate": hc_win_rate,
         "hc_count": hc_count,
@@ -535,7 +636,6 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
         "top_factors": ", ".join(top_factors),
         "sim_table": pd.DataFrame(sim_records),
         "ma120_val": ma120_val,
-        "ma120_entry_min": ma120_entry_min,
         "ma120_disp": ma120_disp_val,
         "ma20_slope5": ma20_slope_val,
         "atr_val": atr_val,
@@ -562,13 +662,17 @@ def run_v2_winning_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, earnings_di
 
 if run_btn:
     ticker = ticker_input.strip().upper()
-    with st.spinner(f"[{ticker}] V2 확정 엔진(120일선·20일기울기·18개 지표 ML·ATR 타점) 분석 중..."):
+    with st.spinner(f"[{ticker}] 5년 패턴 학습 + CNN 공포탐욕지수 + VIX + 120일선 매수·매도 확률 분석 중..."):
         stock = yf.Ticker(ticker)
         df_5y = stock.history(period="5y")
 
         if df_5y.empty or len(df_5y) < 150:
-            st.error(f"'{ticker}' 데이터를 찾을 수 없거나 상장 기간이 너무 짧습니다(120일선 계산 불가). 티커를 확인해 주세요.")
+            st.error(f"'{ticker}' 데이터를 찾을 수 없거나 상장 기간이 너무 짧습니다. 티커를 확인해 주세요.")
         else:
+            # CNN 공포탐욕지수 조회
+            cnn_fg = get_cnn_fear_and_greed()
+
+            # VIX 및 QQQ 5년치 수집
             vix_5y = None
             qqq_5y = None
             try:
@@ -576,13 +680,13 @@ if run_btn:
                 vix_clean = normalize_df(vix_5y)
                 current_vix = float(vix_clean["Close"].iloc[-1])
                 if current_vix < 15:
-                    market_mood = f"{current_vix:.2f} (낙관/탐욕)"
+                    market_mood = f"{current_vix:.2f} (낙관/안정)"
                 elif current_vix < 22:
                     market_mood = f"{current_vix:.2f} (중립/평온)"
                 elif current_vix < 28:
-                    market_mood = f"{current_vix:.2f} (경계/변동성)"
+                    market_mood = f"{current_vix:.2f} (경계/변동성 확대)"
                 else:
-                    market_mood = f"{current_vix:.2f} (패닉/진입차단)"
+                    market_mood = f"{current_vix:.2f} (공포/극심한 변동성)"
             except Exception:
                 market_mood = "확인 불가"
 
@@ -597,7 +701,9 @@ if run_btn:
             target_mean = info.get("targetMeanPrice", "정보 없음")
             earnings_date_str, earnings_dday, earnings_diff_days = get_earnings_date_info(stock, info)
 
-            ml_res, full_data = run_v2_winning_model(stock, df_5y, vix_5y, qqq_5y, earnings_diff_days)
+            ml_res, full_data = run_v2_directional_model(
+                stock, df_5y, vix_5y, qqq_5y, cnn_fg, earnings_diff_days
+            )
 
             df = full_data.tail(126).copy()
             current_price = float(df["Close"].iloc[-1])
@@ -610,74 +716,101 @@ if run_btn:
             recent_closes = [f"${float(p):.2f}" for p in df["Close"].tail(5)]
             recent_trend_str = " -> ".join(recent_closes)
 
-            # 최상단 V2 실전 진입 판정 배너
+            # 최상단 매수 vs 매도 확률 판정 배너 및 확률 게이지
             if ml_res:
-                if ml_res["v2_pass"]:
+                b_prob = ml_res["buy_prob"]
+                s_prob = ml_res["sell_prob"]
+                verdict = ml_res["direction_verdict"]
+
+                if ml_res["direction_side"] == "BUY":
                     st.success(
-                        f"✅ **[V2 진입 조건 전체 통과 — 즉시 시장가 진입 가능]** "
-                        f"120일선 +2% 안착({ml_res['ma120_disp']:+.1f}%) · 20일선 우상향({ml_res['ma20_slope5']:+.2f}%) · "
-                        f"V2 ML 승률 **{ml_res['win_prob']:.1f}%** (기준 55%↑)"
+                        f"🟢 **[{ticker} 현재 판정: {verdict}]**  |  "
+                        f"**매수(상승) 확률 {b_prob:.1f}%**  vs  매도(하락) 확률 {s_prob:.1f}%  "
+                        f"*(순수 ML 승률 {ml_res['ml_buy_prob']:.1f}%, 심리보정 {ml_res['sentiment_adj']:+.1f}%p)*"
+                    )
+                elif ml_res["direction_side"] == "SELL":
+                    st.error(
+                        f"🔴 **[{ticker} 현재 판정: {verdict}]**  |  "
+                        f"매수(상승) 확률 {b_prob:.1f}%  vs  **매도(하락) 확률 {s_prob:.1f}%**  "
+                        f"*(순수 ML 승률 {ml_res['ml_buy_prob']:.1f}%, 심리보정 {ml_res['sentiment_adj']:+.1f}%p)*"
                     )
                 else:
-                    st.error(
-                        f"⛔ **[V2 진입 금지(회피)]** 미충족 사유: {' / '.join(ml_res['fail_reasons'])}"
+                    st.warning(
+                        f"🟡 **[{ticker} 현재 판정: {verdict}]**  |  "
+                        f"**매수(상승) 확률 {b_prob:.1f}%**  vs  **매도(하락) 확률 {s_prob:.1f}%**  "
+                        f"*(순수 ML 승률 {ml_res['ml_buy_prob']:.1f}%, 심리보정 {ml_res['sentiment_adj']:+.1f}%p)*"
                     )
 
-            # 상단 핵심 지표 카드 (1줄)
+                st.progress(
+                    int(round(b_prob)),
+                    text=f"🟢 매수(상승) 우위도 {b_prob:.1f}%  ◀━━━━━━━━━━▶  🔴 매도(하락) 우위도 {s_prob:.1f}%"
+                )
+
+            # 상단 핵심 지표 카드 (1줄: 주가, 매수/매도 확률, 120일선, 20일선 기울기)
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("현재 주가", f"${current_price:.2f}")
-            if ml_res and pd.notna(ml_res["ma120_val"]):
+            if ml_res:
                 m2.metric(
-                    "120일선 이격도 (진입 +2%↑)",
-                    f"{ml_res['ma120_disp']:+.1f}%",
-                    delta=f"120일선 ${ml_res['ma120_val']:.2f} (진입기준 ${ml_res['ma120_entry_min']:.2f})",
+                    "⚖️ 매수 vs 매도 확률",
+                    f"매수 {ml_res['buy_prob']:.1f}%",
+                    delta=f"매도 {ml_res['sell_prob']:.1f}% ({ml_res['direction_verdict'].split('(')[0].strip()})",
                     delta_color="off"
                 )
             else:
-                m2.metric("120일선 이격도", "계산 불가")
+                m2.metric("⚖️ 매수 vs 매도 확률", "데이터 부족")
 
-            m3.metric(
+            if ml_res and pd.notna(ml_res["ma120_val"]):
+                ma120_pos_tag = "120일선 위 (상승추세)" if ml_res["is_above_ma120"] else "120일선 아래 (조정·하락구간)"
+                m3.metric(
+                    "120일선 위치 (이격도)",
+                    f"{ml_res['ma120_disp']:+.1f}%",
+                    delta=f"${ml_res['ma120_val']:.2f} · {ma120_pos_tag}",
+                    delta_color="off"
+                )
+            else:
+                m3.metric("120일선 위치", "계산 불가")
+
+            m4.metric(
                 "20일선 기울기 (5일)",
                 f"{ml_res['ma20_slope5']:+.2f}%" if ml_res else "확인 불가",
-                delta="우상향 통과(+)" if (ml_res and ml_res["cond_ma20_slope"]) else "하락세 차단(-)",
+                delta="단기 우상향(+)" if (ml_res and ml_res["ma20_slope5"] > 0) else "단기 하향(-)",
                 delta_color="off"
             )
-            if ml_res:
-                ml_tag = f"기준 {V2_WIN_PROB_THRESHOLD:.0f}%↑ 통과" if ml_res["cond_ml_prob"] else f"기준 {V2_WIN_PROB_THRESHOLD:.0f}% 미만"
-                m4.metric("🧠 V2 ML 스윙 승률", f"{ml_res['win_prob']:.1f}%", delta=ml_tag, delta_color="off")
-            else:
-                m4.metric("🧠 V2 ML 스윙 승률", "데이터 부족")
 
-            # 상단 핵심 지표 카드 (2줄)
+            # 상단 핵심 지표 카드 (2줄: CNN 공포탐욕지수, VIX, 예상 EPS, 실적발표일)
             m5, m6, m7, m8 = st.columns(4)
-            m5.metric("예상 EPS (Forward)", f"{forward_eps}")
-            m6.metric("시장 공포지수(VIX)", market_mood)
-            m7.metric("📅 다음 실적발표일", earnings_date_str, delta=earnings_dday, delta_color="off")
-            if ml_res:
-                m8.metric(
-                    "📊 유사 3일궤적 10회",
-                    f"{ml_res['sim_wins']}승 {ml_res['sim_total'] - ml_res['sim_wins']}패 ({ml_res['sim_win_rate']:.0f}%)",
-                    delta=f"평균 {ml_res['sim_avg_ret']:+.1f}%",
+            if cnn_fg:
+                cnn_delta_parts = [cnn_fg["label_kr"]]
+                if cnn_fg["diff_1w"] is not None:
+                    cnn_delta_parts.append(f"1주전 대비 {cnn_fg['diff_1w']:+.1f}p")
+                m5.metric(
+                    "🧭 CNN 공포탐욕지수",
+                    f"{cnn_fg['score']:.1f} / 100",
+                    delta=" · ".join(cnn_delta_parts),
                     delta_color="off"
                 )
             else:
-                m8.metric("📊 유사 3일궤적", "계산 불가")
+                m5.metric("🧭 CNN 공포탐욕지수", "조회 지연")
 
-            # 상단 V2 핵심 타점 및 보조 지표 바 (3줄)
+            m6.metric("시장 공포지수(VIX)", market_mood)
+            m7.metric("예상 EPS (Forward)", f"{forward_eps}")
+            m8.metric("📅 다음 실적발표일", earnings_date_str, delta=earnings_dday, delta_color="off")
+
+            # 상단 보조 지표 및 ATR 타점 바 (3줄)
             if ml_res:
                 s1, s2, s3, s4 = st.columns(4)
                 s1.metric("표준 RSI(14) / 밴드(%B)", f"{current_rsi:.1f} / {band_pos:.1f}%", delta=f"RSI 3일: {ml_res['rsi_traj']}", delta_color="off")
                 s2.metric("자금흐름(MFI) / 추세(ADX)", f"{ml_res['mfi14']:.1f} / {ml_res['adx14']:.1f}", delta=f"주봉 20주선 이격 {ml_res['w_ma20_disp']:+.1f}%", delta_color="off")
                 s3.metric(
-                    "🎯 V2 익절 / 본절보호",
-                    f"${ml_res['tp2_price']:.2f} (+{ml_res['tp2_pct']:.1f}%)",
-                    delta=f"+1.6ATR(${ml_res['be_trigger_price']:.2f}) 도달 시 본절이동",
+                    "📊 유사 3일궤적 10회",
+                    f"{ml_res['sim_wins']}승 {ml_res['sim_total'] - ml_res['sim_wins']}패 ({ml_res['sim_win_rate']:.0f}%)",
+                    delta=f"3주 평균 {ml_res['sim_avg_ret']:+.1f}%",
                     delta_color="off"
                 )
                 s4.metric(
-                    "🛡️ V2 손절 / 120일선 이탈선",
-                    f"${ml_res['sl_price']:.2f} ({ml_res['sl_pct']:.1f}%)",
-                    delta=f"종가 ${ml_res['ma120_val']:.2f} 이탈 시 전액매도",
+                    "ATR 파동 기준 (+2 / -1.5)",
+                    f"+{ml_res['tp2_pct']:.1f}% / {ml_res['sl_pct']:.1f}%",
+                    delta=f"목표 ${ml_res['tp2_price']:.2f} / 손절 ${ml_res['sl_price']:.2f}",
                     delta_color="off"
                 )
 
@@ -714,27 +847,21 @@ if run_btn:
                 else:
                     st.info("해당 종목의 과거 5년 EPS 상세 데이터를 불러올 수 없습니다.")
 
-            # V2 머신러닝 검증 상세 표
+            # 머신러닝 검증 상세 표
             if ml_res:
                 hc_str = (
                     f"{ml_res['hc_win_rate']:.1f}% ({ml_res['hc_count']}회 신호)"
                     if ml_res["hc_win_rate"] is not None
-                    else f"최근 1년 내 {V2_WIN_PROB_THRESHOLD:.0f}%↑ 신호 없음"
+                    else "최근 1년 내 55%↑ 신호 없음"
                 )
                 with st.expander(
-                    f"🧠 V2 머신러닝 5년 학습 검증표 (표본 {ml_res['train_samples']}일 / 어닝 직전 {ml_res['excluded_earnings_days']}일 제외 / 최근 {V2_WIN_PROB_THRESHOLD:.0f}%↑ 실제 승률: {hc_str})",
+                    f"🧠 머신러닝 5년 패턴 학습 검증표 (표본 {ml_res['train_samples']}일 / 어닝 직전 {ml_res['excluded_earnings_days']}일 제외 / 최근 55%↑ 실제 승률: {hc_str})",
                     expanded=True
                 ):
                     st.write(
                         f"**핵심 판단 기준 Top 3:** {ml_res['top_factors']}  |  "
-                        f"**전체 최근 검증 정확도:** {ml_res['val_acc']:.1f}%  |  "
-                        f"**V2 기준({V2_WIN_PROB_THRESHOLD:.0f}%↑) 실제 승률:** **{hc_str}**"
-                    )
-                    st.caption(
-                        f"※ V2 실전 운용 규칙: ① 120일선 +2% 이상 안착 & 20일선 기울기(+) & ML 승률 {V2_WIN_PROB_THRESHOLD:.0f}%↑ 시 진입 "
-                        f"② 목표 익절 +2.0 ATR(${ml_res['tp2_price']:.2f}) / 초기 손절 -1.5 ATR(${ml_res['sl_price']:.2f}) "
-                        f"③ 장중 +1.6 ATR(${ml_res['be_trigger_price']:.2f}) 도달 시 본절(${ml_res['be_stop_price']:.2f})로 손절선 이동 "
-                        f"④ 일봉 종가 기준 120일선(${ml_res['ma120_val']:.2f}) 이탈 시 전액 매도"
+                        f"**순수 ML 매수 승률:** **{ml_res['ml_buy_prob']:.1f}%**  |  "
+                        f"**심리 보정:** {ml_res['sentiment_adj']:+.1f}%p ({ml_res['sentiment_notes']})"
                     )
                     st.dataframe(ml_res["sim_table"], use_container_width=True, hide_index=True)
 
@@ -744,52 +871,55 @@ if run_btn:
                     else "확인 불가"
                 )
 
-                v2_status_str = (
-                    "통과 (모든 필수 추세·ML 조건 충족)"
-                    if ml_res["v2_pass"]
-                    else f"진입 금지 (미충족: {', '.join(ml_res['fail_reasons'])})"
-                )
+                if cnn_fg:
+                    cnn_prompt_str = (
+                        f"{cnn_fg['score']:.1f}점 / 100 ({cnn_fg['label_kr']}) | "
+                        f"어제 대비 {cnn_fg['diff_1d']:+.1f}p, 1주일 전 대비 {cnn_fg['diff_1w']:+.1f}p"
+                        if (cnn_fg["diff_1d"] is not None and cnn_fg["diff_1w"] is not None)
+                        else f"{cnn_fg['score']:.1f}점 / 100 ({cnn_fg['label_kr']})"
+                    )
+                else:
+                    cnn_prompt_str = "조회 불가"
 
                 ml_prompt_block = f"""
-[4. V2 확정 엔진 판정 및 머신러닝 5년 학습 결과 (최우선 기준)]
-- V2 실전 진입 게이트 판정: {v2_status_str}
-- 120일 이동평균선: ${ml_res['ma120_val']:.2f} (현재가 이격도 {ml_res['ma120_disp']:+.1f}% / 필수 진입 기준 +2.0% 선: ${ml_res['ma120_entry_min']:.2f})
-- 20일 이동평균선 5일 기울기: {ml_res['ma20_slope5']:+.2f}% (필수 기준: > 0.0%)
-- V2 머신러닝 15거래일 스윙 예상 승률: {ml_res['win_prob']:.1f}% (필수 진입 기준: >= {V2_WIN_PROB_THRESHOLD:.0f}%)
-- 최근 1년 백테스트 {V2_WIN_PROB_THRESHOLD:.0f}%↑ 구간 실제 승률: {hc_str}
-- 과거 유사 3일 궤적 {ml_res['sim_total']}회 실제 성적: {ml_res['sim_wins']}승 {ml_res['sim_total'] - ml_res['sim_wins']}패 (승률 {ml_res['sim_win_rate']:.1f}%, 3주 평균 수익률 {ml_res['sim_avg_ret']:+.1f}%)
+[4. 매수 vs 매도 확률 종합 판정 및 머신러닝 5년 학습 결과 (최핵심 근거)]
+- 최종 방향성 판정: {ml_res['direction_verdict']}
+- 종합 매수(상승) 확률: {ml_res['buy_prob']:.1f}% vs 종합 매도(하락) 확률: {ml_res['sell_prob']:.1f}%
+- 순수 V2 ML 3주 상승 승률: {ml_res['ml_buy_prob']:.1f}% / 심리 보정치: {ml_res['sentiment_adj']:+.1f}%p ({ml_res['sentiment_notes']})
+- 120일 이동평균선 상태: {ml_res['regime_text']} (120일선 아래나 VIX 28 이상이라고 무조건 금지하지 말고, 역발상 과매도 반등 기회인지 하락 추세 연장인지 확률로 판단할 것)
+- 20일 이동평균선 5일 기울기: {ml_res['ma20_slope5']:+.2f}%
+- 과거 유사 3일 궤적 {ml_res['sim_total']}회 실제 성적: {ml_res['sim_wins']}승 {ml_res['sim_total'] - ml_res['sim_wins']}패 (상승 승률 {ml_res['sim_win_rate']:.1f}%, 3주 평균 수익률 {ml_res['sim_avg_ret']:+.1f}%)
 - 핵심 영향 변수 Top 3: {ml_res['top_factors']}
 
-[5. V2 확정 ATR 타점 및 청산 기준 수치]
-- 진입 기준가(현재가): ${current_price:.2f} (14일 ATR: ${ml_res['atr_val']:.2f})
-- 1차 부분 익절가 (+1.2 ATR): ${ml_res['tp1_price']:.2f} (+{ml_res['tp1_pct']:.1f}%)
-- 본절 보호 발동가 (+1.6 ATR): ${ml_res['be_trigger_price']:.2f} (+{ml_res['be_trig_pct']:.1f}%) -> 도달 시 다음 날부터 손절선을 ${ml_res['be_stop_price']:.2f}(본절 +0.15%)로 상향
-- 최종 목표 익절가 (+2.0 ATR): ${ml_res['tp2_price']:.2f} (+{ml_res['tp2_pct']:.1f}%)
-- 초기 절대 손절가 (-1.5 ATR): ${ml_res['sl_price']:.2f} ({ml_res['sl_pct']:.1f}%)
-- 강제 추세 청산선 (120일선): ${ml_res['ma120_val']:.2f} (일봉 종가 이탈 시 손절가 도달 전이라도 즉시 전액 매도)
+[5. 시장 공포·탐욕 심리 (CNN Fear & Greed + VIX)]
+- CNN 공포탐욕지수: {cnn_prompt_str}
+- VIX 공포지수: {market_mood}
 
-[6. 보조 흐름·수급·상대강도]
-- 표준 RSI 3일 궤적: {ml_res['rsi_traj']} / 밴드 %B 2일 변화: {ml_res['bp_traj']}
-- MFI(14): {ml_res['mfi14']:.1f} / ADX(14): {ml_res['adx14']:.1f} / 주봉 20주선 이격: {ml_res['w_ma20_disp']:+.1f}%
-- QQQ 대비 10일 상대강도: {rs_prompt_str}
+[6. 실전 ATR 타점 및 주요 기준선 수치]
+- 현재가: ${current_price:.2f} (14일 ATR: ${ml_res['atr_val']:.2f})
+- 1차 부분 익절 (+1.2 ATR): ${ml_res['tp1_price']:.2f} (+{ml_res['tp1_pct']:.1f}%)
+- 본절 보호 발동 (+1.6 ATR): ${ml_res['be_trigger_price']:.2f} (+{ml_res['be_trig_pct']:.1f}%) -> 도달 시 다음 날부터 손절선을 ${ml_res['be_stop_price']:.2f}(본절 +0.15%)로 상향
+- 최종 목표 익절 (+2.0 ATR): ${ml_res['tp2_price']:.2f} (+{ml_res['tp2_pct']:.1f}%)
+- 초기 절대 손절 (-1.5 ATR): ${ml_res['sl_price']:.2f} ({ml_res['sl_pct']:.1f}%)
+- 120일 이동평균선: ${ml_res['ma120_val']:.2f}
+- 보조 지표: RSI 3일 궤적({ml_res['rsi_traj']}), MFI({ml_res['mfi14']:.1f}), ADX({ml_res['adx14']:.1f}), 주봉 20주선 이격({ml_res['w_ma20_disp']:+.1f}%), QQQ 상대강도({rs_prompt_str})
 """
             else:
-                ml_prompt_block = "\n[4. V2 엔진 판정]\n- 120일선 또는 상장 기간 부족으로 V2 진입 불가 (진입 금지 처리할 것)\n"
+                ml_prompt_block = "\n[4. 분석 결과]\n- 상장 기간 부족으로 머신러닝 확률 미산출\n"
 
             # AI 스윙 분석 요청
             client = genai.Client(api_key=API_KEY)
             chart_image = Image.open(chart_filename)
 
             prompt = f"""
-너는 백테스트 검증을 마친 V2 퀀트 스윙 시스템의 수석 트레이더다.
-나와 지인들만 보는 실전 매매 기준표이므로 애매모호한 표현을 완전히 배제하고 확실한 숫자와 단정적인 행동 지침만 제시해라.
+너는 5년 머신러닝 확률 모델, 120일 추세선, VIX, CNN 공포탐욕지수를 결합해 2~3주 단기 스윙의 '매수 우위 vs 매도 우위'를 판정하는 실전 트레이더다.
+나와 지인들만 보는 실전 매매 기준표이므로 애매모호한 표현을 완전히 배제하고 확실한 확률 숫자와 단정적인 행동 지침만 제시해라.
 
 [절대 규칙 - 어길 시 실격]
 1. "~할 수 있습니다", "~로 보입니다", "상황에 따라 다릅니다", "신중한 접근이 필요합니다", "개인 판단에 맡깁니다" 같은 회피성·추측성 문장을 절대 쓰지 마라. 모든 문장은 "~이다", "~한다", "~에서 매수하고 ~에서 매도한다"로 단정 지어 끝내라.
-2. 최종 행동 지침은 반드시 아래 V2 시스템 규칙을 100% 따라라:
-   - [4. V2 확정 엔진 판정]이 '통과'일 때만 **즉시 시장가 진입**을 선언해라.
-   - 하나라도 미충족(ML 승률 55% 미만, 실적발표 임박)이면 무조건 **진입 금지(회피)**로 선언하고, 주가가 어느 가격($000.00)을 회복해야 다시 진입 후보가 되는지 못 박아라.
-3. 타점표의 가격은 제공된 V2 확정 ATR 수치(1차 +1.2 ATR, 본절보호 +1.6 ATR, 2차 +2.0 ATR, 손절 -1.5 ATR, 120일선 이탈 매도선)를 그대로 사용해 정확한 단일 달러($000.00)로 기재해라.
+2. 120일선 아래에 있거나 VIX가 28 이상이라고 해서 무조건 '진입 금지'로 퉁치지 마라. 반드시 제공된 **매수(상승) 확률(%)과 매도(하락) 확률(%)**을 직접 비교해 어느 쪽 확률이 더 높은지 명확히 선언해라.
+   - 예: 120일선 아래라도 CNN 공포탐욕지수 극단적 공포 + 과매도 + ML 반등 승률이 높으면 '매수 우위(역발상 반등 매수)'로 판정하고, 반대로 하락 추세가 강하고 매도 확률이 높으면 '매도 우위(보유 시 청산·비중 축소 / 신규 매수 보류)'로 판정해라.
+3. 모든 가격은 단일 달러 가격($000.00)으로 명확히 기재해라.
 
 [분석 대상 데이터: {ticker}]
 [1. 기술적 지표 및 최근 추세]
@@ -801,31 +931,28 @@ if run_btn:
 - 연간 EPS 추이(과거 -> 향후 예상): {eps_trend_summary}
 - 최근 12개월 EPS: {trailing_eps} / 향후 예상 EPS: {forward_eps} / 월가 평균 목표주가: ${target_mean}
 - 다음 실적발표 예정일: {earnings_date_str} ({earnings_dday})
-
-[3. 시장 공포·탐욕 심리]
-- 현재 시장 상태(VIX): {market_mood}
 {ml_prompt_block}
 
 아래 양식 그대로 군더더기 없이 작성해라:
 
-### 🎯 최종 행동 지침: [즉시 시장가 진입 / 진입 금지(회피)] 중 택1
-* **V2 시스템 핵심 판정 (4줄 요약):**
-  1. (V2 ML 승률, 과거 유사 3일 궤적 10회 성적 해석)
-  2. (RSI 3일 궤적, MFI/ADX 수급, QQQ 상대강도 및 VIX 해석)
-  3. (5년 EPS 추세 및 향후 예상 EPS 방향성 판정)
+### ⚖️ 최종 확률 판정: [{ml_res['direction_verdict'] if ml_res else '판정 불가'}] (매수 {ml_res['buy_prob']:.1f}% vs 매도 {ml_res['sell_prob']:.1f}%)
+* **매수·매도 확률 핵심 근거 (4줄 요약):**
+  1. (머신러닝 3주 상승 승률과 과거 유사 3일 궤적 10회 결과 기반 매수 vs 매도 우위 해석)
+  2. (120일선 위치, 20일선 기울기, RSI 3일 궤적, MFI/ADX 수급 판정)
+  3. (CNN 공포탐욕지수 점수와 VIX를 결합한 시장 심리 및 역발상/추세 해석)
+  4. (5년 EPS 추세 및 향후 예상 EPS 방향성 판정)
 
-### 💰 V2 2~3주 스윙 확정 타점 및 청산 규칙
-* **진입가:** $000.00 (현재가 기준)
+### 💰 매수 관점 실전 스윙 타점표 (매수 진입 시 기준)
+* **매수 기준가:** $000.00 (현재가 기준 또는 눌림목 지정가)
 * **1차 부분 익절 (+1.2 ATR):** $000.00 (+0.0%)
 * **본절 보호 발동 (+1.6 ATR):** $000.00 (+0.0%) 도달 시 다음 날부터 손절선을 **$000.00(본절 +0.15%)**으로 상향 고정한다.
 * **최종 목표 익절 (+2.0 ATR):** $000.00 (+0.0% / 전량 익절)
-* **초기 절대 손절 (-1.5 ATR):** $000.00 (-0.0%)
-* **120일선 강제 청산선:** **$000.00** (일봉 종가 기준 이탈 시 손절가 도달 전이라도 즉시 전액 매도한다)
-* **손익비:** 1 : 1.33 (+2.0 ATR : -1.5 ATR)
+* **절대 손절가 (-1.5 ATR):** $000.00 (-0.0% / 종가 기준 이탈 시 손절)
 
-### ⚠️ 전략 무효화 조건 및 실적발표({earnings_date_str}, {earnings_dday}) 대응
-* **재진입 / 폐기 기준:** (진입 금지 상태라면 재진입이 허용되는 120일선 +2% 돌파 가격 명시, 진입 상태라면 120일선 이탈 청산 조건 재확인)
-* **실적발표 대응:** ({earnings_dday} 기준 15거래일 보유 기간 내 실적발표 포함 여부를 따져 '발표 전날 장 마감 전 전량 청산한다' 또는 '발표일 전까지 스윙 보유한다' 중 하나로 명확히 지시)
+### 🛡️ 매도 및 리스크 관리 기준선 (보유자·하락 방어 기준)
+* **반등 시 매도 저항선:** **$000.00** (매도 우위 구간이거나 120일선 아래 반등 시 물량 축소·이익 실현 가격)
+* **추세 기준선 (120일선):** **$000.00** (현재가 대비 위치 및 종가 이탈/돌파 시 대응 행동)
+* **실적발표({earnings_date_str}, {earnings_dday}) 대응:** ({earnings_dday} 기준 15거래일 보유 기간 내 실적발표 포함 여부를 따져 '발표 전날 장 마감 전 전량 청산한다' 또는 '발표일 전까지 스윙 보유한다' 중 하나로 명확히 지시)
 """
 
             candidate_models = [
@@ -864,24 +991,25 @@ if run_btn:
                 time.sleep(0.8)
 
             st.divider()
-            st.subheader(f"🤖 {ticker} V2 2~3주 스윙 확정 전략표")
+            st.subheader(f"🤖 {ticker} 2~3주 스윙 매수·매도 확률 전략표")
             if report_text:
                 st.markdown(report_text)
             elif ml_res:
-                st.warning("AI 서버 일시 지연으로 V2 확정 퀀트 엔진 결과를 직접 출력합니다.")
-                if ml_res["v2_pass"]:
-                    action_call = f"즉시 시장가 진입 (V2 ML 승률 {ml_res['win_prob']:.1f}% / 120일선 +{ml_res['ma120_disp']:.1f}% 안착)"
-                else:
-                    action_call = f"진입 금지(회피) ({', '.join(ml_res['fail_reasons'])})"
-
+                st.warning("AI 서버 일시 지연으로 퀀트 확률 엔진 결과를 직접 출력합니다.")
                 st.markdown(f"""
-### 🎯 최종 행동 지침: {action_call}
-* **진입가:** ${current_price:.2f}
+### ⚖️ 최종 확률 판정: {ml_res['direction_verdict']} (매수 {ml_res['buy_prob']:.1f}% vs 매도 {ml_res['sell_prob']:.1f}%)
+* **현재 추세 위치:** {ml_res['regime_text']} / 20일선 기울기 {ml_res['ma20_slope5']:+.2f}%
+* **시장 심리:** {ml_res['sentiment_notes']} / VIX {market_mood}
+
+### 💰 매수 관점 실전 스윙 타점표
+* **매수 기준가:** ${current_price:.2f}
 * **1차 부분 익절 (+1.2 ATR):** ${ml_res['tp1_price']:.2f} (+{ml_res['tp1_pct']:.1f}%)
 * **본절 보호 발동 (+1.6 ATR):** ${ml_res['be_trigger_price']:.2f} (+{ml_res['be_trig_pct']:.1f}%) 도달 시 다음 날부터 손절선을 **${ml_res['be_stop_price']:.2f}**으로 상향 고정한다.
 * **최종 목표 익절 (+2.0 ATR):** ${ml_res['tp2_price']:.2f} (+{ml_res['tp2_pct']:.1f}%)
-* **초기 절대 손절 (-1.5 ATR):** ${ml_res['sl_price']:.2f} ({ml_res['sl_pct']:.1f}%)
-* **120일선 강제 청산선:** **${ml_res['ma120_val']:.2f}** (일봉 종가 기준 이탈 시 즉시 전액 매도한다)
-* **손익비:** 1 : 1.33
+* **절대 손절가 (-1.5 ATR):** ${ml_res['sl_price']:.2f} ({ml_res['sl_pct']:.1f}%)
+
+### 🛡️ 매도 및 리스크 관리 기준선
+* **반등 시 매도 저항선:** **${max(ma20_line, ml_res['tp1_price']):.2f}**
+* **120일 이동평균선:** **${ml_res['ma120_val']:.2f}**
 * **실적발표 일정:** {earnings_date_str} ({earnings_dday}) — 발표 전날 장 마감 전 전량 청산한다.
 """)

@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 import time
@@ -27,7 +28,6 @@ import streamlit as st
 import yfinance as yf
 import mplfinance as mpf
 import matplotlib.pyplot as plt
-from PIL import Image
 from google import genai
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
@@ -293,6 +293,84 @@ def build_eps_chart(stock_obj, info_dict, ticker_symbol):
 
     summary_parts = [f"{lbl}: ${val:.2f}" for lbl, val in zip(all_labels, all_values)]
     return eps_filename, " -> ".join(summary_parts)
+
+
+def call_gemini_auto(api_key, prompt_text):
+    """현재 API 키에서 실제 사용 가능한 모델을 서버에서 자동 조회해 호출"""
+    if not api_key:
+        return None, "Streamlit Secrets에 GEMINI_API_KEY가 등록되지 않았습니다."
+
+    clients_to_try = [("AI Studio", genai.Client(api_key=api_key))]
+    if api_key.startswith("AQ."):
+        clients_to_try.append(("Vertex Express", genai.Client(vertexai=True, api_key=api_key)))
+
+    fallback_models = [
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-preview",
+        "gemini-flash-latest",
+        "gemini-3.5-flash",
+        "gemini-3.0-flash",
+        "gemini-2.5-flash-lite",
+    ]
+    exclude_keywords = (
+        "embedding", "imagen", "veo", "tts", "audio",
+        "image", "aqa", "robotics", "computer-use", "deep-research"
+    )
+
+    def model_priority(name):
+        low = name.lower()
+        m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
+        ver = float(m.group(1)) if m else 0.0
+        is_38_flash = 0 if low == "gemini-3.8-flash" else 1
+        is_flash = 0 if "flash" in low else 1
+        is_preview = 1 if ("preview" in low or "exp" in low) else 0
+        return (is_38_flash, is_flash, -ver, is_preview, low)
+
+    error_logs = []
+
+    for mode_name, active_client in clients_to_try:
+        discovered = []
+        try:
+            for m in active_client.models.list():
+                m_name = getattr(m, "name", "") or ""
+                short_name = m_name.replace("models/", "")
+                if not short_name.startswith("gemini"):
+                    continue
+                if short_name == "gemini-2.5-flash":
+                    continue
+                if any(k in short_name.lower() for k in exclude_keywords):
+                    continue
+                actions = (
+                    getattr(m, "supported_actions", None)
+                    or getattr(m, "supported_generation_methods", None)
+                    or []
+                )
+                if actions and "generateContent" not in actions:
+                    continue
+                discovered.append(short_name)
+        except Exception as e:
+            error_logs.append(f"[{mode_name} 목록조회] {str(e)[:120]}")
+
+        discovered_sorted = sorted(list(set(discovered)), key=model_priority)
+        if discovered_sorted:
+            models_to_try = discovered_sorted[:6]
+        else:
+            models_to_try = fallback_models
+
+        for model_name in models_to_try:
+            try:
+                response = active_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt_text
+                )
+                if response and response.text:
+                    return response.text, f"{mode_name} / {model_name}"
+            except Exception as e:
+                error_logs.append(f"[{mode_name} / {model_name}] {str(e)[:140]}")
+                time.sleep(0.3)
+                continue
+
+    return None, " | ".join(error_logs[:4]) if error_logs else "알 수 없는 오류"
 
 
 def run_v2_directional_model(stock_obj, df_5y, vix_5y=None, qqq_5y=None, cnn_fg=None, earnings_diff_days=None):
@@ -910,7 +988,6 @@ if run_btn:
             else:
                 ml_prompt_block = "\n[4. 분석 결과]\n- 상장 기간 부족으로 머신러닝 확률 미산출\n"
 
-            # AI 스윙 분석 요청 (AQ. / AIza 키 자동 호환)
             prompt = f"""
 너는 5년 머신러닝 확률 모델, 120일 추세선, VIX, CNN 공포탐욕지수를 결합해 2~3주 단기 스윙의 '매수 우위 vs 매도 우위'를 판정하는 실전 트레이더다.
 나와 지인들만 보는 실전 매매 기준표이므로 애매모호한 표현을 완전히 배제하고 확실한 확률 숫자와 단정적인 행동 지침만 제시해라.
@@ -954,46 +1031,15 @@ if run_btn:
 * **실적발표({earnings_date_str}, {earnings_dday}) 대응:** ({earnings_dday} 기준 15거래일 보유 기간 내 실적발표 포함 여부를 따져 '발표 전날 장 마감 전 전량 청산한다' 또는 '발표일 전까지 스윙 보유한다' 중 하나로 명확히 지시)
 """
 
-            candidate_models = [
-                "gemini-3.8-flash",
-                "gemini-3.5-flash-lite",
-                "gemini-4-hydrogen",
-                "gemini-4-argon",
-                "gemini-2.5-flash"
-            ]
-
-            report_text = None
-            last_error = "Streamlit Secrets에 GEMINI_API_KEY가 등록되지 않았습니다."
-
-            if API_KEY:
-                clients_to_try = []
-                if API_KEY.startswith("AQ."):
-                    clients_to_try.append(genai.Client(vertexai=True, api_key=API_KEY))
-                clients_to_try.append(genai.Client(api_key=API_KEY))
-
-                for active_client in clients_to_try:
-                    for model_name in candidate_models:
-                        try:
-                            response = active_client.models.generate_content(
-                                model=model_name,
-                                contents=prompt
-                            )
-                            if response and response.text:
-                                report_text = response.text
-                                break
-                        except Exception as e:
-                            last_error = str(e)
-                            time.sleep(0.3)
-                            continue
-                    if report_text:
-                        break
+            report_text, ai_status = call_gemini_auto(API_KEY, prompt)
 
             st.divider()
             st.subheader(f"🤖 {ticker} 2~3주 스윙 매수·매도 확률 전략표")
             if report_text:
+                st.caption(f"⚡ 연결된 AI 모델: {ai_status}")
                 st.markdown(report_text)
             elif ml_res:
-                st.warning(f"AI 응답 실패 (원인: {last_error}) — 퀀트 확률 엔진 결과를 직접 출력합니다.")
+                st.warning(f"AI 응답 실패 ({ai_status}) — 퀀트 확률 엔진 결과를 직접 출력합니다.")
                 st.markdown(f"""
 ### ⚖️ 최종 확률 판정: {ml_res['direction_verdict']} (매수 {ml_res['buy_prob']:.1f}% vs 매도 {ml_res['sell_prob']:.1f}%)
 * **현재 추세 위치:** {ml_res['regime_text']} / 20일선 기울기 {ml_res['ma20_slope5']:+.2f}%

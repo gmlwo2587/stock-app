@@ -1,6 +1,9 @@
+import gc
 import os
+import re
 import sys
 import json
+import time
 import subprocess
 import urllib.request
 from datetime import datetime
@@ -27,13 +30,42 @@ import yfinance as yf
 from sklearn.ensemble import RandomForestClassifier
 
 HORIZON_DAYS = 15  # V2 스윙 기준 기간 (15거래일 = 3주)
+CHUNK_SIZE = 40    # 무료 서버 메모리·속도 안정화를 위한 분할 다운로드 단위
 
-PRESETS = {
-    "전체 통합 스캔 (32종목)": [
-        "NVDA", "MU", "AMD", "ASML", "TSM", "AVGO", "QCOM", "ARM", "LRCX", "AMAT", "MRVL", "SMCI",
-        "AAPL", "MSFT", "GOOGL", "AMZN", "META", "TSLA", "NFLX", "PLTR", "ORCL", "CRM",
-        "VST", "CEG", "GEV", "VRT", "ETN", "PWR", "SMR", "OKLO", "CCJ", "NEE"
-    ],
+# 실시간 순위 조회 실패 시 즉시 대체되는 미국 시가총액 상위 200종목 백업 리스트
+FALLBACK_US_TOP200 = [
+    # 1 ~ 50
+    "AAPL", "NVDA", "MSFT", "GOOGL", "AMZN", "TSM", "META", "TSLA", "AVGO", "LLY",
+    "BRK-B", "WMT", "JPM", "MU", "V", "AMD", "XOM", "JNJ", "MA", "ABBV",
+    "COST", "PLTR", "CVX", "KO", "PG", "CSCO", "MRK", "HD", "GE", "BAC",
+    "ORCL", "PANW", "INTC", "UNH", "PM", "MS", "RTX", "CAT", "TXN", "AMAT",
+    "AMGN", "TMO", "WFC", "LRCX", "ANET", "GS", "NFLX", "LIN", "IBM", "CRWD",
+    # 51 ~ 100
+    "ASML", "DELL", "DIS", "GILD", "AXP", "GEV", "APH", "C", "VZ", "PEP",
+    "MCD", "KLAC", "WELL", "NEE", "UNP", "ABT", "DE", "TMUS", "BLK", "CRM",
+    "QCOM", "ARM", "ISRG", "NOW", "UBER", "BKNG", "SCHW", "SPGI", "TJX", "SYK",
+    "BSX", "LOW", "HON", "ETN", "DHR", "PFE", "T", "APP", "ACN", "INTU",
+    "PGR", "VRTX", "NVO", "BX", "LMT", "BA", "ADI", "COP", "COF", "CB",
+    # 101 ~ 150
+    "PLD", "MDT", "MMC", "ADP", "CEG", "VRT", "VST", "SO", "DUK", "SBUX",
+    "NKE", "CMCSA", "FI", "ICE", "CME", "MCO", "BMY", "CI", "ELV", "REGN",
+    "HCA", "SHW", "PH", "TT", "WM", "NOC", "GD", "ITW", "EMR", "MMM",
+    "UPS", "FDX", "CSX", "NSC", "PWR", "JCI", "CTAS", "TDG", "HWM", "URI",
+    "SNPS", "CDNS", "MRVL", "NXPI", "MSI", "FTNT", "ADBE", "WDAY", "ADSK", "ROP",
+    # 151 ~ 200
+    "PYPL", "COIN", "HOOD", "MSTR", "SHOP", "SPOT", "ABNB", "DASH", "MELI", "SE",
+    "NET", "DDOG", "SNOW", "ZS", "RBLX", "ORLY", "AZO", "MAR", "HLT", "CMG",
+    "RCL", "GM", "F", "CL", "MDLZ", "MO", "TGT", "KR", "MNST", "SYY",
+    "SLB", "EOG", "WMB", "KMI", "OKE", "LNG", "PSX", "MPC", "VLO", "CCJ",
+    "AMT", "EQIX", "DLR", "O", "SPG", "FCX", "NEM", "ECL", "APD", "USB"
+]
+
+MEGA_ADRS = ["TSM", "ASML", "ARM", "NVO"]
+DUPLICATE_CLASSES = {"GOOG", "FOX", "NWSA", "BF-A"}
+
+THEME_PRESETS = {
+    "미국 시가총액 상위 100종목 (약 35초)": "TOP100",
+    "미국 시가총액 상위 200종목 (약 75초)": "TOP200",
     "AI · 반도체 핵심주 (12종목)": [
         "NVDA", "MU", "AMD", "ASML", "TSM", "AVGO", "QCOM", "ARM", "LRCX", "AMAT", "MRVL", "SMCI"
     ],
@@ -46,9 +78,61 @@ PRESETS = {
     "직접 입력만 스캔": []
 }
 
-st.set_page_config(page_title="V2 매수확률 TOP 종목 스캐너", layout="wide")
-st.title("🔎 V2 매수확률 TOP 종목 자동 스캐너")
-st.write("V2 5년 머신러닝(18개 지표) + CNN 공포탐욕지수 + VIX를 일괄 계산해 현재 매수확률이 높은 종목을 순서대로 찾아줍니다. (AI API 미사용 · 무제한 스캔)")
+st.set_page_config(page_title="V2 미국 시총 TOP 200 매수확률 스캐너", layout="wide")
+st.title("🔎 V2 미국 시가총액 TOP 100/200 매수확률 스캐너")
+st.write("V2 5년 머신러닝(18개 지표) + CNN 공포탐욕지수 + VIX를 일괄 계산해 미국 시가총액 상위 종목 중 매수확률이 가장 높은 순으로 정렬합니다. (AI API 미사용 · 무제한 스캔)")
+
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_live_sp500_ranked():
+    """S&P 500 실시간 시가총액 비중 순위 조회 (6시간 캐시, 실패 시 빈 리스트 반환)"""
+    url = "https://www.slickcharts.com/sp500"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    }
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+        raw_syms = re.findall(r'/symbol/([A-Z0-9.\-]+)"', html)
+        cleaned = []
+        seen = set()
+        for sym in raw_syms:
+            yf_sym = sym.replace(".", "-").upper()
+            if yf_sym in DUPLICATE_CLASSES or yf_sym in seen:
+                continue
+            seen.add(yf_sym)
+            cleaned.append(yf_sym)
+        if len(cleaned) >= 200:
+            return cleaned
+    except Exception:
+        pass
+    return []
+
+
+def build_top_cap_list(limit=100, include_adrs=True):
+    """실시간 시총 순위 우선 로드, 실패 시 내장 TOP 200 사용"""
+    live_list = fetch_live_sp500_ranked()
+    if live_list:
+        source_label = "S&P 500 실시간 시총 순위"
+        base = list(live_list)
+        if include_adrs:
+            # S&P 500에 없는 미국 상장 초대형 ADR(TSM, ASML, ARM, NVO) 상단 반영
+            extra = [t for t in MEGA_ADRS if t not in base]
+            base = base[:10] + extra + base[10:]
+            source_label += " + 초대형 ADR(TSM·ASML·ARM·NVO)"
+        return base[:limit], source_label
+    else:
+        source_label = "내장 미국 시총 TOP 200 리스트"
+        base = list(FALLBACK_US_TOP200)
+        if not include_adrs:
+            base = [t for t in base if t not in MEGA_ADRS]
+        return base[:limit], source_label
 
 
 def normalize_df(df_raw):
@@ -145,7 +229,7 @@ def get_cnn_fear_and_greed():
         return None
 
 
-def score_single_stock_v2(ticker, df_5y, vix_df, qqq_df, cnn_fg):
+def score_single_stock_v2(ticker, df_5y, vix_df, qqq_df, cnn_fg, n_trees=120):
     """단일 종목 V2 ML 매수확률 + 정석 통과/과매도 여부 + ATR 타점 계산"""
     if df_5y is None or df_5y.empty or len(df_5y) < 180:
         return None
@@ -266,14 +350,13 @@ def score_single_stock_v2(ticker, df_5y, vix_df, qqq_df, cnn_fg):
     if latest_valid.empty or len(train_df) < 120 or train_df["Target"].nunique() < 2:
         return None
 
-    X_all = train_df[feature_cols].values
-    y_all = train_df["Target"].astype(int).values
-    X_latest = latest_valid[feature_cols].values
+    X_all = train_df[feature_cols].values.astype(np.float32)
+    y_all = train_df["Target"].astype(np.int8).values
+    X_latest = latest_valid[feature_cols].values.astype(np.float32)
 
-    # 최근 데이터 최대 3배 가중치 학습 (스트림릿 무료서버 안정성을 위해 n_jobs=1, 180트리 적용)
     w_all = np.exp(np.linspace(0.0, np.log(3.0), len(X_all)))
     model = RandomForestClassifier(
-        n_estimators=180, max_depth=5, min_samples_leaf=12, random_state=42, n_jobs=1
+        n_estimators=n_trees, max_depth=5, min_samples_leaf=12, random_state=42, n_jobs=1
     )
     model.fit(X_all, y_all, sample_weight=w_all)
     ml_buy_prob = float(model.predict_proba(X_latest)[0][1]) * 100.0
@@ -371,20 +454,35 @@ def score_single_stock_v2(ticker, df_5y, vix_df, qqq_df, cnn_fg):
 # ==========================================
 # 상단 스캔 설정 영역
 # ==========================================
-col_set1, col_set2 = st.columns([1.2, 2.0])
+col_set1, col_set2 = st.columns([1.3, 2.0])
 with col_set1:
-    selected_preset = st.selectbox("스캔할 종목군 선택", list(PRESETS.keys()), index=0)
+    selected_preset = st.selectbox("스캔할 종목군 선택", list(THEME_PRESETS.keys()), index=0)
 with col_set2:
     custom_tickers_str = st.text_input(
         "추가할 관심 티커 (쉼표로 구분, 선택 사항)",
-        placeholder="예: IONQ, RKLB, MSTR, COIN, SOXL"
+        placeholder="예: IONQ, RKLB, SMCI, SOXL, OKLO"
     )
+
+include_adrs = st.checkbox(
+    "시총 상위 스캔 시 미국 상장 초대형 반도체·글로벌 ADR 포함 (TSM, ASML, ARM, NVO)",
+    value=True
+)
 
 scan_btn = st.button("🚀 매수확률 TOP 종목 일괄 스캔 시작", type="primary", use_container_width=True)
 
 if scan_btn:
-    base_list = list(PRESETS[selected_preset])
-    extra_list = [t.strip().upper() for t in custom_tickers_str.split(",") if t.strip()]
+    t_start = time.time()
+    preset_val = THEME_PRESETS[selected_preset]
+    source_note = selected_preset
+
+    if preset_val == "TOP100":
+        base_list, source_note = build_top_cap_list(limit=100, include_adrs=include_adrs)
+    elif preset_val == "TOP200":
+        base_list, source_note = build_top_cap_list(limit=200, include_adrs=include_adrs)
+    else:
+        base_list = list(preset_val)
+
+    extra_list = [t.strip().upper().replace(".", "-") for t in custom_tickers_str.split(",") if t.strip()]
     target_tickers = list(dict.fromkeys(base_list + extra_list))
 
     if not target_tickers:
@@ -405,29 +503,41 @@ if scan_btn:
         except Exception:
             qqq_df = None
 
-        progress_bar.progress(12, text=f"{len(target_tickers)}개 종목 5년 주가 일괄 다운로드 중...")
-
-        try:
-            batch_raw = yf.download(
-                tickers=target_tickers,
-                period="5y",
-                group_by="ticker",
-                auto_adjust=True,
-                threads=True,
-                progress=False
-            )
-        except Exception as e:
-            batch_raw = None
-            st.error(f"주가 일괄 다운로드 중 오류가 발생했습니다: {e}")
-
+        total_n = len(target_tickers)
+        n_trees = 120 if total_n >= 80 else 180
         results = []
         failed_tickers = []
+        processed = 0
 
-        if batch_raw is not None:
-            total_n = len(target_tickers)
-            for idx, tk in enumerate(target_tickers, 1):
-                pct = 15 + int((idx / total_n) * 85)
-                progress_bar.progress(min(pct, 99), text=f"[{idx}/{total_n}] {tk} V2 머신러닝 매수확률 계산 중...")
+        # 40종목씩 분할 다운로드 및 즉시 계산·메모리 해제 (200종목 안정 처리)
+        for chunk_start in range(0, total_n, CHUNK_SIZE):
+            chunk = target_tickers[chunk_start: chunk_start + CHUNK_SIZE]
+            chunk_end = chunk_start + len(chunk)
+            pct_dl = 5 + int((processed / total_n) * 90)
+            progress_bar.progress(
+                min(pct_dl, 98),
+                text=f"주가 다운로드 중 ({chunk_start + 1}~{chunk_end} / {total_n}종목)..."
+            )
+
+            try:
+                batch_raw = yf.download(
+                    tickers=chunk,
+                    period="5y",
+                    group_by="ticker",
+                    auto_adjust=True,
+                    threads=True,
+                    progress=False
+                )
+            except Exception:
+                batch_raw = None
+
+            for tk in chunk:
+                processed += 1
+                pct_calc = 5 + int((processed / total_n) * 94)
+                progress_bar.progress(
+                    min(pct_calc, 99),
+                    text=f"[{processed}/{total_n}] {tk} V2 머신러닝 매수확률 계산 중..."
+                )
 
                 sub_df = extract_ticker_df(batch_raw, tk)
                 if sub_df.empty:
@@ -436,12 +546,16 @@ if scan_btn:
                     except Exception:
                         sub_df = pd.DataFrame()
 
-                row_res = score_single_stock_v2(tk, sub_df, vix_df, qqq_df, cnn_fg)
+                row_res = score_single_stock_v2(tk, sub_df, vix_df, qqq_df, cnn_fg, n_trees=n_trees)
                 if row_res:
                     results.append(row_res)
                 else:
                     failed_tickers.append(tk)
 
+            del batch_raw
+            gc.collect()
+
+        elapsed_sec = time.time() - t_start
         progress_bar.progress(100, text="스캔 완료!")
         progress_bar.empty()
 
@@ -453,9 +567,11 @@ if scan_btn:
             st.session_state["scan_cnn"] = cnn_fg
             st.session_state["scan_vix"] = current_vix
             st.session_state["scan_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            st.session_state["scan_elapsed"] = elapsed_sec
+            st.session_state["scan_source"] = source_note
             st.session_state["scan_failed"] = failed_tickers
         else:
-            st.error("분석 가능한 종목 데이터가 없습니다. 티커 철자를 확인해 주세요.")
+            st.error("분석 가능한 종목 데이터가 없습니다. 잠시 후 다시 시도해 주세요.")
 
 
 # ==========================================
@@ -466,9 +582,12 @@ if "scan_df" in st.session_state:
     cnn_fg = st.session_state.get("scan_cnn")
     cur_vix = st.session_state.get("scan_vix")
     scan_time = st.session_state.get("scan_time", "")
+    scan_elapsed = st.session_state.get("scan_elapsed", 0.0)
+    scan_source = st.session_state.get("scan_source", "")
     failed_list = st.session_state.get("scan_failed", [])
 
     st.divider()
+    st.caption(f"📌 스캔 기준: {scan_source} | 소요 시간: {scan_elapsed:.1f}초")
 
     # 시장 환경 요약 바
     c1, c2, c3, c4 = st.columns(4)
@@ -492,7 +611,7 @@ if "scan_df" in st.session_state:
             horizontal=True
         )
     with f_col2:
-        min_prob = st.slider("최소 매수확률(%) 필터", min_value=0, max_value=80, value=50, step=5)
+        min_prob = st.slider("최소 매수확률(%) 필터", min_value=0, max_value=80, value=55, step=5)
 
     filtered = res_df[res_df["매수확률(%)"] >= min_prob].copy()
     if filter_mode.startswith("🔥"):
@@ -505,7 +624,7 @@ if "scan_df" in st.session_state:
 
     # TOP 3 하이라이트 카드
     if not filtered.empty:
-        st.subheader(f"🏆 조건 충족 매수확률 TOP {min(3, len(filtered))}")
+        st.subheader(f"🏆 조건 충족 매수확률 TOP {min(3, len(filtered))} (총 {len(filtered)}종목 검색됨)")
         top_cols = st.columns(min(3, len(filtered)))
         for i in range(min(3, len(filtered))):
             row = filtered.iloc[i]
@@ -546,11 +665,11 @@ if "scan_df" in st.session_state:
         st.download_button(
             "📥 스캔 결과 CSV 엑셀 다운로드",
             data=csv_bytes,
-            file_name=f"v2_scanner_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            file_name=f"v2_top_scanner_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
             mime="text/csv"
         )
     else:
         st.warning("선택한 필터 조건을 만족하는 종목이 없습니다. 최소 매수확률 슬라이더를 낮추거나 '전체 랭킹 보기'로 전환해 보세요.")
 
     if failed_list:
-        st.caption(f"데이터 부족 또는 조회 실패로 제외된 티커: {', '.join(failed_list)}")
+        st.caption(f"데이터 부족 또는 조회 실패로 제외된 티커 ({len(failed_list)}개): {', '.join(failed_list)}")

@@ -339,4 +339,393 @@ def generate_fast_wf_scores(data, wf_idx, feature_cols, max_depth, min_leaf, max
         if n_tr >= 120:
             X_tr = X_mat[train_start:train_end][use_mask]
             y_tr = y_vec[train_start:train_end][use_mask]
-            w = np.exp(np.linspace(0.0, np.log(
+            w = np.exp(np.linspace(0.0, np.log(TIME_DECAY_MAX), n_tr))
+            model = RandomForestRegressor(
+                n_estimators=n_trees,
+                max_depth=max_depth,
+                min_samples_leaf=min_leaf,
+                max_features=max_features,
+                random_state=42,
+                n_jobs=1
+            )
+            model.fit(X_tr, y_tr, sample_weight=w)
+            scores[-1] = float(model.predict(X_mat[t_last].reshape(1, -1))[0])
+
+    return scores
+
+
+def calc_latest_percentile(score_arr, window=RANK_WINDOW, min_obs=60):
+    cur = score_arr[-1]
+    if np.isnan(cur):
+        return np.nan
+    hist = score_arr[max(0, len(score_arr) - window):]
+    hist = hist[~np.isnan(hist)]
+    if len(hist) < min_obs:
+        return np.nan
+    return float(((np.sum(hist < cur) + 0.5 * np.sum(hist == cur)) / len(hist)) * 100.0)
+
+
+def score_single_stock_v5(ticker, df_raw, ed_df, vix_df, qqq_df, n_trees=50, retrain_step=42):
+    """단일 종목 V5-Rot 점수 · 1년 백분위 · 어닝/EPS 방어 정보 산출"""
+    if df_raw is None or df_raw.empty or len(df_raw) < 420:
+        return None
+
+    data = df_raw.copy()
+
+    # 1. 이동평균선 및 볼린저 밴드
+    data["MA20"] = data["Close"].rolling(20).mean()
+    data["MA60"] = data["Close"].rolling(60).mean()
+    data["MA120"] = data["Close"].rolling(120).mean()
+    data["Std20"] = data["Close"].rolling(20).std()
+    data["Upper"] = data["MA20"] + (data["Std20"] * 2)
+    data["Lower"] = data["MA20"] - (data["Std20"] * 2)
+
+    band_range = (data["Upper"] - data["Lower"]).replace(0, np.nan)
+    data["Band_Pos"] = (data["Close"] - data["Lower"]) / band_range * 100.0
+    data["Band_Width"] = band_range / data["MA20"].replace(0, np.nan) * 100.0
+
+    # 2. V2 일봉 15지표 + V4 수급 축
+    data["RSI_Wilder"] = calc_wilder_rsi(data["Close"], 14)
+    data["RSI_Chg1"] = data["RSI_Wilder"] - data["RSI_Wilder"].shift(1)
+    data["RSI_Chg2"] = data["RSI_Wilder"] - data["RSI_Wilder"].shift(2)
+    data["RSI_Bounce5"] = data["RSI_Wilder"] - data["RSI_Wilder"].rolling(5).min()
+    data["Band_Pos_Chg2"] = data["Band_Pos"] - data["Band_Pos"].shift(2)
+    data["MA20_Slope5"] = (data["MA20"] / data["MA20"].shift(5) - 1.0) * 100.0
+    data["MA60_Disp"] = (data["Close"] / data["MA60"] - 1.0) * 100.0
+    data["MA120_Disp"] = (data["Close"] / data["MA120"] - 1.0) * 100.0
+
+    vol_ma20 = data["Volume"].rolling(20).mean().replace(0, np.nan)
+    vol_ma5 = data["Volume"].rolling(5).mean()
+    data["Vol_Trend3"] = data["Volume"].rolling(3).mean() / vol_ma20
+    data["Vol_Flow"] = np.log((vol_ma5 / vol_ma20).clip(lower=1e-4))
+
+    tp = (data["High"] + data["Low"] + data["Close"]) / 3.0
+    rmf = tp * data["Volume"]
+    tp_diff = tp.diff()
+    pos_mf = rmf.where(tp_diff > 0, 0.0).rolling(14).sum()
+    neg_mf = rmf.where(tp_diff < 0, 0.0).rolling(14).sum()
+    data["MFI14"] = (100.0 - (100.0 / (1.0 + pos_mf / neg_mf.replace(0, np.nan)))).where(neg_mf != 0, 100.0)
+
+    q_close = qqq_df["Close"].reindex(data.index).ffill()
+    q_ma20 = q_close.rolling(20).mean()
+    data["RS_QQQ_10d"] = (data["Close"].pct_change(10) - q_close.pct_change(10)) * 100.0
+    data["QQQ_MA20_Disp"] = (q_close / q_ma20 - 1.0) * 100.0
+    data["VIX"] = vix_df["Close"].reindex(data.index).ffill().bfill()
+
+    # 3. 어닝/EPS 메타데이터 결합
+    e_meta = parse_earnings_meta(ed_df, data.index, data["VIX"])
+    data["Pre_Earnings"] = e_meta["pre_earn_mask"]
+    data["NonPrice_Axis"] = e_meta["non_price"]
+
+    # 4. 15거래일 수익률 정답지 (±30% 클리핑)
+    fwd_ret = (data["Close"].shift(-HORIZON_DAYS) / data["Close"] - 1.0) * 100.0
+    data["Target_Ret"] = fwd_ret.clip(-RET_CLIP, RET_CLIP)
+    data = data.replace([np.inf, -np.inf], np.nan)
+
+    n = len(data)
+    wf_start = max(250, n - RANK_WINDOW - 5)
+    if n - wf_start < 120:
+        return None
+    wf_idx = np.arange(wf_start, n)
+
+    s_v2_arr = generate_fast_wf_scores(
+        data, wf_idx, V2_FEATURES, max_depth=5, min_leaf=12,
+        max_features="sqrt", n_trees=n_trees, retrain_step=retrain_step
+    )
+    s_v4_arr = generate_fast_wf_scores(
+        data, wf_idx, V4_FEATURES, max_depth=4, min_leaf=20,
+        max_features=None, n_trees=n_trees, retrain_step=retrain_step
+    )
+    s_v5_arr = (s_v2_arr + s_v4_arr) / 2.0
+
+    p_v2 = calc_latest_percentile(s_v2_arr, window=RANK_WINDOW)
+    p_v4 = calc_latest_percentile(s_v4_arr, window=RANK_WINDOW)
+    p_v5 = calc_latest_percentile(s_v5_arr, window=RANK_WINDOW)
+    cur_sv2, cur_sv4, cur_sv5 = float(s_v2_arr[-1]), float(s_v4_arr[-1]), float(s_v5_arr[-1])
+
+    if any(np.isnan(x) for x in [p_v2, p_v4, p_v5, cur_sv2, cur_sv4, cur_sv5]):
+        return None
+
+    # V5-Agree 매수 합의 & V5-Rot 청산 판정
+    v5_agree = (p_v2 >= BUY_PCT_TH) and (p_v4 >= BUY_PCT_TH) and (cur_sv2 > MIN_EXP_RET) and (cur_sv4 > MIN_EXP_RET)
+    v5_exit = (p_v5 <= SELL_PCT_TH)
+    earn_warn = e_meta["earn_warning"]
+
+    if v5_agree and not earn_warn:
+        signal_tag = "🟢 V5-Agree 매수"
+    elif v5_agree and earn_warn:
+        signal_tag = "🟡 합의(어닝주의)"
+    elif v5_exit:
+        signal_tag = "🔴 청산구간(35%↓)"
+    else:
+        signal_tag = "➖ 관망/보유유지"
+
+    if earn_warn:
+        earn_badge = f"⚠️ 어닝 D-{e_meta['days_to_earn']}"
+    elif e_meta["days_to_earn"] is not None:
+        earn_badge = f"✅ 안전 (D-{e_meta['days_to_earn']})"
+    else:
+        earn_badge = "➖ 일정없음"
+
+    cur = data.iloc[-1]
+    eps_val = e_meta["latest_eps_surp"]
+
+    return {
+        "티커": ticker,
+        "시그널": signal_tag,
+        "어닝경고": earn_badge,
+        "V5기대수익(%)": round(cur_sv5, 2),
+        "V5백분위": round(p_v5, 1),
+        "V2백분위": round(p_v2, 1),
+        "V2예측(%)": round(cur_sv2, 2),
+        "V4백분위": round(p_v4, 1),
+        "V4예측(%)": round(cur_sv4, 2),
+        "직전EPS서프(%)": round(eps_val, 1) if pd.notna(eps_val) else np.nan,
+        "3축기준": e_meta["axis_label"],
+        "현재가($)": round(float(cur["Close"]), 2),
+        "120일선 이격(%)": round(float(cur["MA120_Disp"]), 1) if pd.notna(cur["MA120_Disp"]) else np.nan,
+        "RSI(14)": round(float(cur["RSI_Wilder"]), 1) if pd.notna(cur["RSI_Wilder"]) else np.nan,
+        "_v5_agree": v5_agree,
+        "_v5_agree_safe": v5_agree and (not earn_warn),
+        "_v5_exit": v5_exit,
+        "_earn_warn": earn_warn,
+    }
+
+
+# ==========================================
+# 상단 스캔 설정 영역
+# ==========================================
+col_set1, col_set2 = st.columns([1.3, 2.0])
+with col_set1:
+    selected_preset = st.selectbox("스캔할 종목군 선택", list(THEME_PRESETS.keys()), index=0)
+with col_set2:
+    custom_tickers_str = st.text_input(
+        "추가할 관심 티커 (쉼표로 구분, 선택 사항)",
+        placeholder="예: IONQ, RKLB, SMCI, OKLO, PLTR"
+    )
+
+include_adrs = st.checkbox(
+    "시총 상위 스캔 시 미국 상장 초대형 반도체·글로벌 ADR 포함 (TSM, ASML, ARM, NVO)",
+    value=True
+)
+
+scan_btn = st.button("🚀 V5-Rot 매수후보 일괄 스캔 시작", type="primary", use_container_width=True)
+
+if scan_btn:
+    t_start = time.time()
+    preset_val = THEME_PRESETS[selected_preset]
+    source_note = selected_preset
+
+    if preset_val == "TOP100":
+        base_list, source_note = build_top_cap_list(limit=100, include_adrs=include_adrs)
+    elif preset_val == "TOP200":
+        base_list, source_note = build_top_cap_list(limit=200, include_adrs=include_adrs)
+    else:
+        base_list = list(preset_val)
+
+    extra_list = [t.strip().upper().replace(".", "-") for t in custom_tickers_str.split(",") if t.strip()]
+    target_tickers = list(dict.fromkeys(base_list + extra_list))
+
+    if not target_tickers:
+        st.warning("스캔할 티커를 1개 이상 선택하거나 입력해 주세요.")
+    else:
+        start_str = (datetime.now() - timedelta(days=365 * 6)).strftime("%Y-%m-%d")
+        progress_bar = st.progress(0, text="시장 기준 데이터(VIX · QQQ) 6년 치 불러오는 중...")
+
+        try:
+            vix_df = normalize_df(yf.Ticker("^VIX").history(start=start_str))
+            qqq_df = normalize_df(yf.Ticker("QQQ").history(start=start_str))
+            current_vix = float(vix_df["Close"].iloc[-1])
+        except Exception as e:
+            st.error(f"시장 기준 데이터(VIX/QQQ) 조회 실패: {e}")
+            st.stop()
+
+        total_n = len(target_tickers)
+        n_trees = 45 if total_n >= 80 else 60
+        retrain_step = 42 if total_n >= 80 else 21
+
+        results, failed_tickers = [], []
+        processed = 0
+
+        for chunk_start in range(0, total_n, CHUNK_SIZE):
+            chunk = target_tickers[chunk_start: chunk_start + CHUNK_SIZE]
+            chunk_end = chunk_start + len(chunk)
+            pct_dl = 5 + int((processed / total_n) * 90)
+            progress_bar.progress(
+                min(pct_dl, 96),
+                text=f"주가 및 분기 EPS 일괄 다운로드 중 ({chunk_start + 1}~{chunk_end} / {total_n}종목)..."
+            )
+
+            try:
+                batch_raw = yf.download(
+                    tickers=chunk,
+                    start=start_str,
+                    group_by="ticker",
+                    auto_adjust=True,
+                    threads=True,
+                    progress=False
+                )
+            except Exception:
+                batch_raw = None
+
+            # 분기 EPS 및 다음 어닝 일정 병렬 수집
+            earn_map = {}
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                for tk_e, ed_e in ex.map(fetch_earnings_safe, chunk):
+                    earn_map[tk_e] = ed_e
+
+            for tk in chunk:
+                processed += 1
+                pct_calc = 5 + int((processed / total_n) * 94)
+                progress_bar.progress(
+                    min(pct_calc, 99),
+                    text=f"[{processed}/{total_n}] {tk} V5-Rot(V2+V4) 회귀 점수 및 백분위 계산 중..."
+                )
+
+                sub_df = extract_ticker_df(batch_raw, tk)
+                if sub_df.empty:
+                    try:
+                        sub_df = normalize_df(yf.Ticker(tk).history(start=start_str))
+                    except Exception:
+                        sub_df = pd.DataFrame()
+
+                row_res = score_single_stock_v5(
+                    tk, sub_df, earn_map.get(tk), vix_df, qqq_df,
+                    n_trees=n_trees, retrain_step=retrain_step
+                )
+                if row_res:
+                    results.append(row_res)
+                else:
+                    failed_tickers.append(tk)
+
+            del batch_raw, earn_map
+            gc.collect()
+
+        elapsed_sec = time.time() - t_start
+        progress_bar.progress(100, text="스캔 완료!")
+        progress_bar.empty()
+
+        if results:
+            # V5-Agree 안전 매수 후보 최우선 -> V5 기대수익률 높은 순 정렬
+            res_df = pd.DataFrame(results).sort_values(
+                by=["_v5_agree_safe", "_v5_agree", "V5기대수익(%)", "V5백분위"],
+                ascending=[False, False, False, False]
+            ).reset_index(drop=True)
+            st.session_state["v5_scan_df"] = res_df
+            st.session_state["v5_scan_vix"] = current_vix
+            st.session_state["v5_scan_time"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+            st.session_state["v5_scan_elapsed"] = elapsed_sec
+            st.session_state["v5_scan_source"] = source_note
+            st.session_state["v5_scan_failed"] = failed_tickers
+        else:
+            st.error("분석 가능한 종목 데이터가 없습니다. 잠시 후 다시 시도해 주세요.")
+
+
+# ==========================================
+# 스캔 결과 출력 및 실시간 필터링
+# ==========================================
+if "v5_scan_df" in st.session_state:
+    res_df = st.session_state["v5_scan_df"]
+    cur_vix = st.session_state.get("v5_scan_vix")
+    scan_time = st.session_state.get("v5_scan_time", "")
+    scan_elapsed = st.session_state.get("v5_scan_elapsed", 0.0)
+    scan_source = st.session_state.get("v5_scan_source", "")
+    failed_list = st.session_state.get("v5_scan_failed", [])
+
+    st.divider()
+    st.caption(
+        f"📌 스캔 기준: {scan_source} | 소요 시간: {scan_elapsed:.1f}초 | "
+        f"운용 원칙: 고정 5슬롯(종목당 20%) · 빈 슬롯 발생 시 V5 기대수익 최상위 순 진입 · V5 하위 35% 일괄 청산"
+    )
+
+    agree_safe_cnt = int(res_df["_v5_agree_safe"].sum())
+    agree_all_cnt = int(res_df["_v5_agree"].sum())
+    exit_cnt = int(res_df["_v5_exit"].sum())
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("스캔 완료 종목", f"{len(res_df)}개", delta=f"기준 {scan_time}", delta_color="off")
+    c2.metric("🟢 V5-Agree 매수 (어닝안전)", f"{agree_safe_cnt}개", delta=f"어닝임박 포함 {agree_all_cnt}개", delta_color="off")
+    c3.metric("🔴 보유 시 청산 경고 (35%↓)", f"{exit_cnt}개", delta="V5 하위 35% 이탈 종목", delta_color="off")
+    c4.metric("현재 VIX 공포지수", f"{cur_vix:.2f}" if cur_vix is not None else "-")
+
+    f_col1, f_col2 = st.columns([2.2, 1.0])
+    with f_col1:
+        filter_mode = st.radio(
+            "필터 모드",
+            [
+                "🟢 V5-Agree 매수 후보만 (어닝 5일 전 제외)",
+                "🟡 V5-Agree 전체 (어닝 임박 포함)",
+                "🔴 보유 시 청산 경고 (V5 백분위 ≤ 35%)",
+                "전체 종목 랭킹 보기"
+            ],
+            horizontal=True
+        )
+    with f_col2:
+        min_eps_only = st.checkbox("직전 분기 EPS 서프라이즈 플러스(+)만 보기", value=False)
+
+    filtered = res_df.copy()
+    if filter_mode.startswith("🟢"):
+        filtered = filtered[filtered["_v5_agree_safe"]]
+    elif filter_mode.startswith("🟡"):
+        filtered = filtered[filtered["_v5_agree"]]
+    elif filter_mode.startswith("🔴"):
+        filtered = filtered[filtered["_v5_exit"]].sort_values(by="V5백분위", ascending=True)
+
+    if min_eps_only:
+        filtered = filtered[filtered["직전EPS서프(%)"].fillna(-999) > 0]
+
+    filtered = filtered.reset_index(drop=True)
+    filtered.insert(0, "순위", range(1, len(filtered) + 1))
+
+    if not filtered.empty:
+        # 매수 후보 TOP 5 슬롯 하이라이트
+        if filter_mode.startswith("🟢") or filter_mode.startswith("🟡"):
+            top_k = min(3, len(filtered))
+            st.subheader(f"🏆 V5-Rot 빈 슬롯 최우선 진입 후보 TOP {top_k} (총 {len(filtered)}종목 충족)")
+            top_cols = st.columns(top_k)
+            for i in range(top_k):
+                row = filtered.iloc[i]
+                eps_txt = f"{row['직전EPS서프(%)']:+.1f}%" if pd.notna(row["직전EPS서프(%)"]) else "데이터없음"
+                with top_cols[i]:
+                    st.info(
+                        f"**#{i+1} {row['티커']}** | {row['어닝경고']}  \n"
+                        f"### V5 기대수익 {row['V5기대수익(%)']:+.2f}% (백분위 {row['V5백분위']:.1f}%)  \n"
+                        f"현재가 **${row['현재가($)']:.2f}** | 직전 EPS 서프라이즈 **{eps_txt}**  \n"
+                        f"V2: **{row['V2백분위']:.1f}%** ({row['V2예측(%)']:+.1f}%) / "
+                        f"V4: **{row['V4백분위']:.1f}%** ({row['V4예측(%)']:+.1f}%)"
+                    )
+
+        display_cols = [
+            "순위", "티커", "시그널", "어닝경고",
+            "V5기대수익(%)", "V5백분위", "V2백분위", "V2예측(%)", "V4백분위", "V4예측(%)",
+            "직전EPS서프(%)", "3축기준", "현재가($)", "120일선 이격(%)", "RSI(14)"
+        ]
+        st.dataframe(
+            filtered[display_cols],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "V5백분위": st.column_config.ProgressColumn("V5백분위", format="%.1f%%", min_value=0, max_value=100),
+                "V2백분위": st.column_config.NumberColumn("V2백분위", format="%.1f%%"),
+                "V4백분위": st.column_config.NumberColumn("V4백분위", format="%.1f%%"),
+                "현재가($)": st.column_config.NumberColumn("현재가($)", format="$%.2f"),
+            }
+        )
+
+        st.caption(
+            "※ V5-Rot 실전 운용 가이드: 총자산 5분할(종목당 20%) 고정 · 평균 호흡 1~1.5개월(33.5거래일) 중기 스윙 · "
+            "진입 전 정밀 분석 앱(app.py)에서 직전 분기 EPS 추이와 미보유/보유 중 상세 전략을 최종 확인하세요."
+        )
+
+        csv_bytes = filtered[display_cols].to_csv(index=False).encode("utf-8-sig")
+        st.download_button(
+            "📥 V5-Rot 스캔 결과 CSV 다운로드",
+            data=csv_bytes,
+            file_name=f"v5_rot_scanner_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+            mime="text/csv"
+        )
+    else:
+        st.warning("현재 조건을 충족하는 종목이 없습니다. '전체 종목 랭킹 보기'로 전환해 상위 종목의 V5 백분위를 확인하세요.")
+
+    if failed_list:
+        st.caption(f"상장 기간 부족(420거래일 미만) 또는 조회 실패로 제외된 티커 ({len(failed_list)}개): {', '.join(failed_list)}")

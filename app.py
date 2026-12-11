@@ -627,4 +627,20 @@ if "v5_detail_res" in st.session_state:
         else:
             st.info("야후 파이낸스에서 과거 분기 EPS 서프라이즈 이력을 제공하지 않는 종목이라 V4 3축을 VIX로 대체했습니다.")
 
-    st.markdown("#### 📈 최근 1년 V5 · V2 · V4 상대
+    st.markdown("#### 📈 최근 1년 V5 · V2 · V4 상대 백분위 추이 (매수선 70% / 일괄청산선 35%)")
+    chart_df = res["hist"].tail(252).copy()
+    pct_chart = pd.DataFrame({
+        "V5 합산 백분위": chart_df["p_v5"],
+        "V2 단기 백분위": chart_df["p_v2"],
+        "V4 중기·EPS 백분위": chart_df["p_v4"],
+        "매수선(70%)": 70.0,
+        "청산선(35%)": 35.0
+    }, index=chart_df.index)
+    st.line_chart(pct_chart, height=320)
+
+    price_chart = pd.DataFrame({
+        "종가($)": chart_df["Close"],
+        "120일선($)": chart_df["MA120"]
+    }, index=chart_df.index)
+    st.markdown("#### 💵 최근 1년 주가 vs 120일 이동평균선")
+    st.line_chart(price_chart, height=260)

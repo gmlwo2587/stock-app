@@ -1221,4 +1221,78 @@ with tab_detail:
         st.subheader(f"📌 {res['name']} ({res['ticker']} · {res['mkt_name']}) 정밀 리포트 — 기준일: {res['latest_dt']}")
 
         k1, k2, k3, k4, k5 = st.columns(5)
-        k1.metric("현재 주가", f"{cur_
+        k1.metric("현재 주가", f"{cur_close:,.0f}원", delta=f"120일선 대비 {ma120_disp:+.1f}%" if pd.notna(ma120_disp) else None, delta_color="off")
+        k2.metric("V5 합산 백분위", f"{res['p_v5']:.1f}%", delta=f"15일 기대수익 {res['s_v5']:+.2f}%", delta_color="off")
+        k3.metric("V2 단기 일봉 (15지표)", f"{res['p_v2']:.1f}%", delta=f"기대수익 {res['s_v2']:+.2f}%", delta_color="off")
+        k4.metric("V4 직교 3축 (추세·수급·환율)", f"{res['p_v4']:.1f}%", delta=f"기대수익 {res['s_v4']:+.2f}%", delta_color="off")
+        fx_txt = f"{res['cur_krw']:,.1f}원" if pd.notna(res["cur_krw"]) else "-"
+        fx_delta = f"20일 이격 {krw_disp:+.2f}%" if pd.notna(krw_disp) else None
+        k5.metric("원/달러 환율 (3축 매크로)", fx_txt, delta=fx_delta, delta_color="off")
+
+        st.markdown("### ⚖️ 포지션별 실전 대응 전략 (미보유 중 vs 보유 중)")
+        col_u, col_h = st.columns(2)
+
+        def render_kr_box(container, title, view_dict):
+            with container:
+                st.markdown(f"#### {title}")
+                lvl = view_dict["level"]
+                if lvl == "success":
+                    st.success(f"### {view_dict['action']}")
+                elif lvl == "warning":
+                    st.warning(f"### {view_dict['action']}")
+                elif lvl == "error":
+                    st.error(f"### {view_dict['action']}")
+                else:
+                    st.info(f"### {view_dict['action']}")
+                for r_txt in view_dict["reasons"]:
+                    st.markdown(f"- {r_txt}")
+
+        render_kr_box(col_u, "🛒 미보유 중이라면 (신규 진입 관점)", dual["unheld"])
+        h_title = "💼 보유 중이라면 (홀딩 · 50% 축소 · 전량 청산 관점)"
+        if dual["held"]["pnl_pct"] is not None:
+            h_title += f" — 현재 {dual['held']['pnl_pct']:+.2f}%"
+        render_kr_box(col_h, h_title, dual["held"])
+
+        st.divider()
+
+        c_left, c_right = st.columns([1.1, 1.3])
+        with c_left:
+            st.markdown("#### ✅ V5-Agree 4대 조건 체크리스트")
+            chk_rows = [
+                {"항목": k_name, "현재 수치": v_str, "통과 여부": "🟢 통과" if passed else "🔴 미달"}
+                for k_name, (passed, v_str) in dual["checks"].items()
+            ]
+            st.dataframe(pd.DataFrame(chk_rows), use_container_width=True, hide_index=True)
+
+        with c_right:
+            lat = res["latest"]
+            st.markdown("#### 🔬 V4 직교 3축 & 주요 일봉 지표 현황")
+            st.markdown(
+                f"- **V4 1축 (120일선 이격도):** `{lat['MA120_Disp']:+.1f}%` (120일선 `{ma120_val:,.0f}원`)\n"
+                f"- **V4 2축 (거래량 수급 Vol_Flow):** `{lat['Vol_Flow']:+.2f}` (0 이상이면 5일 거래량 유입)\n"
+                f"- **V4 3축 (비가격 매크로):** `{res['axis_label']}` (`{krw_disp:+.2f}%`)\n"
+                f"- **V2 일봉 핵심:** RSI(14) `{lat['RSI_Wilder']:.1f}` | 볼린저 %B `{lat['Band_Pos']:.1f}%` | MFI `{lat['MFI14']:.1f}` | 시장대비 10일 강도 `{lat['RS_MKT_10d']:+.1f}%`\n"
+                f"- **실적발표 일정:** " + (
+                    f"`{res['next_earn_dt']} (D-{res['days_to_earn']})`" if res["days_to_earn"] is not None
+                    else "`야후 일정 미제공 — 매수 전 DART/증권사 공시 10초 확인 필수`"
+                )
+            )
+
+        st.markdown("#### 📈 최근 1년 V5 · V2 · V4 상대 백분위 추이 (매수선 70% / 일괄청산선 35%)")
+        chart_df = res["hist"].tail(252).copy()
+        pct_chart = pd.DataFrame({
+            "V5 합산 백분위": chart_df["p_v5"],
+            "V2 단기 백분위": chart_df["p_v2"],
+            "V4 중기·환율 백분위": chart_df["p_v4"],
+            "매수선(70%)": 70.0,
+            "청산선(35%)": 35.0
+        }, index=chart_df.index)
+        st.line_chart(pct_chart, height=320)
+
+        price_chart = pd.DataFrame({
+            "종가(원)": chart_df["Close"],
+            "120일선(원)": chart_df["MA120"]
+        }, index=chart_df.index)
+        st.markdown("#### 💵 최근 1년 주가 vs 120일 이동평균선")
+        st.line_chart(price_chart, height=260)
+# ===== 여기까지 전부 복사 =====

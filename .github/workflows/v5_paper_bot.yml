@@ -2,9 +2,8 @@ name: V5-Rot US Paper Bot
 
 on:
   schedule:
-    # 평일 미국장 개장 10분 뒤 자동 실행 (썸머타임/겨울시간 둘 다 커버 · 중복은 파이썬이 자동 차단)
-    - cron: "40 13 * * 1-5"
-    - cron: "40 14 * * 1-5"
+    # 한국시간 매일 새벽 03:00 자동 실행 (화~토 새벽 3시 = 미국장 월~금 오후 1~2시 정규시간)
+    - cron: "0 18 * * 1-5"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -16,6 +15,7 @@ on:
 jobs:
   run-v5-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

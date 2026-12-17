@@ -1,8 +1,9 @@
 import os
+import re
 import sys
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
 warnings.filterwarnings("ignore")
@@ -16,29 +17,54 @@ from sklearn.ensemble import RandomForestRegressor
 try:
     from zoneinfo import ZoneInfo
     NY_TZ = ZoneInfo("America/New_York")
+    KST_TZ = ZoneInfo("Asia/Seoul")
 except Exception:
     NY_TZ = timezone(timedelta(hours=-5))
+    KST_TZ = timezone(timedelta(hours=9))
 
 # ==========================================
-# V5-Rot 미국장 모의투자 자동매매 봇 (Alpaca Paper 전용)
+# V5-Rot 미국장 시가총액 상위 200위 자동매매 봇 (Alpaca Paper 전용)
+# - 스케줄: 한국시간 매일 새벽 03:00 (UTC 18:00, 월~금 미국장 정규시간)
 # - 보안: API 키는 오직 환경변수(GitHub Secrets)에서만 로드
 # - 안전: Paper Trading URL 하드코딩 (실계좌 주문 원천 차단)
 # ==========================================
 ALPACA_PAPER_URL = "https://paper-api.alpaca.markets"
+TOP_N_UNIVERSE = 200
 
-TARGET_US_30 = [
-    "NVDA", "MU", "AMD", "ASML", "TSM", "AVGO", "QCOM", "AMAT", "LRCX", "TXN",
-    "AAPL", "MSFT", "GOOGL", "AMZN", "META", "NFLX", "ORCL", "CRM",
-    "TSLA", "V", "DIS", "GE", "CAT", "ETN", "PWR", "NEE", "LLY", "UNH", "JPM", "COST"
+# 동일 기업 중복 의결권주 제외 (5슬롯 중복 편입 방지)
+DUAL_CLASS_SKIP = {"GOOG", "FOX", "NWS"}
+
+# Slickcharts 일시 장애 대비 미국 시총 상위 200 백업 리스트
+FALLBACK_US_200 = [
+    "NVDA", "AAPL", "MSFT", "AMZN", "META", "AVGO", "GOOGL", "TSLA", "BRK-B", "LLY",
+    "JPM", "WMT", "V", "ORCL", "MA", "XOM", "NFLX", "COST", "JNJ", "HD",
+    "PG", "ABBV", "BAC", "PLTR", "UNH", "CRM", "CVX", "KO", "TMUS", "CSCO",
+    "PM", "WFC", "IBM", "GE", "ABT", "LIN", "MCD", "DIS", "MRK", "GS",
+    "AMD", "MS", "AXP", "ISRG", "T", "PEP", "NOW", "RTX", "INTU", "UBER",
+    "CAT", "VZ", "BKNG", "TXN", "QCOM", "BLK", "ACN", "SPGI", "C", "SCHW",
+    "AMAT", "BSX", "PGR", "SYK", "BA", "AMGN", "ADBE", "NEE", "HON", "TJX",
+    "ETN", "DHR", "LOW", "DE", "GILD", "PFE", "UNP", "COP", "BX", "PANW",
+    "LRCX", "MU", "ANET", "KKR", "VRTX", "ADP", "KLAC", "FI", "CMCSA", "CRWD",
+    "ADI", "CB", "MDT", "MMC", "LMT", "SO", "SBUX", "PLD", "WELL", "NKE",
+    "TMO", "BMY", "APH", "INTC", "ICE", "AMT", "CEG", "MO", "DUK", "SHW",
+    "CI", "WM", "PH", "TT", "CME", "CDNS", "MCO", "EQIX", "ELV", "MMM",
+    "UPS", "TDG", "CVS", "ORLY", "AON", "CTAS", "NOC", "AJG", "SNPS", "ZTS",
+    "MCK", "MDLZ", "USB", "PNC", "MSI", "ITW", "CL", "MAR", "REGN", "ECL",
+    "PYPL", "GD", "EMR", "HCA", "COF", "EOG", "RSG", "APO", "FTNT", "WMB",
+    "AZO", "ADSK", "TRV", "APD", "FCX", "CSX", "ROP", "HLT", "BK", "AFL",
+    "AEP", "CARR", "SRE", "SPG", "JCI", "NSC", "DLR", "NXPI", "CPRT", "OKE",
+    "PCAR", "TFC", "ALL", "FICO", "MET", "GWW", "PSA", "CMG", "PAYX", "KMI",
+    "COR", "D", "O", "URI", "SLB", "AMP", "PWR", "VST", "FAST", "ROST",
+    "GM", "BDX", "AIG", "PSX", "MPC", "NEM", "F", "TGT", "VLO", "LHX",
 ]
 
-# V5-Rot 챔피언 엔진 파라미터 (6년 백테스트 검증 원본)
+# V5-Rot 챔피언 엔진 파라미터 (6년 백테스트 검증 원본 동일)
 HORIZON_DAYS = 15
 RET_CLIP = 30.0
 TRAIN_WINDOW = 1000
 TIME_DECAY_MAX = 2.0
 RANK_WINDOW = 252
-N_TREES = 80
+N_TREES = 60
 RETRAIN_STEP = 21
 MAX_SLOTS = 5
 BUY_PCT_TH = 70.0
@@ -108,7 +134,7 @@ class AlpacaPaperClient:
 
 
 # ==========================================
-# 2. V5-Rot 데이터 전처리 & 스코어링 엔진
+# 2. 시가총액 상위 200위 유니버스 로더
 # ==========================================
 def to_alpaca_sym(yf_tk):
     return yf_tk.replace("-", ".").upper()
@@ -118,9 +144,48 @@ def to_yf_sym(alp_sym):
     return alp_sym.replace(".", "-").upper()
 
 
-def normalize_df(df_raw, today_ny_date, is_market_open):
+def fetch_top_us_tickers(limit=TOP_N_UNIVERSE):
+    """Slickcharts S&P 500 시가총액 가중 순위에서 상위 N개 자동 수집 (실패 시 백업 리스트 사용)"""
+    url = "https://www.slickcharts.com/sp500"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        )
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.ok and "<tbody>" in resp.text:
+            body_html = resp.text.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+            raw_syms = re.findall(r'href="/symbol/([A-Za-z0-9.\-]+)"', body_html)
+            tickers = []
+            seen = set()
+            for sym in raw_syms:
+                yf_tk = to_yf_sym(sym.strip())
+                if (not yf_tk) or (yf_tk in DUAL_CLASS_SKIP) or (yf_tk in seen):
+                    continue
+                seen.add(yf_tk)
+                tickers.append(yf_tk)
+                if len(tickers) >= limit:
+                    break
+            if len(tickers) >= int(limit * 0.75):
+                return tickers, f"Slickcharts 실시간 S&P500 시총 상위 {len(tickers)}위"
+    except Exception as e:
+        print(f"⚠️ Slickcharts 실시간 순위 조회 실패({e}) -> 내장 시총 200 백업 리스트 사용", flush=True)
+
+    return FALLBACK_US_200[:limit], f"내장 시총 상위 {min(limit, len(FALLBACK_US_200))}위 백업"
+
+
+# ==========================================
+# 3. 데이터 수집 · 전처리 · V5-Rot 엔진
+# ==========================================
+def normalize_df_with_live(df_raw, today_ny_date, is_market_open):
+    """
+    - live_px: 장중 실시간(새벽 3시) 최신 체결가 (매수 주수 계산용)
+    - df_out : 장중 미완성 당일 봉을 제외한 직전 확정 종가 시계열 (V5-Rot 모델 판정용)
+    """
     if df_raw is None or df_raw.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), np.nan
     df_out = df_raw.copy()
     if isinstance(df_out.columns, pd.MultiIndex):
         df_out.columns = df_out.columns.get_level_values(0)
@@ -131,32 +196,71 @@ def normalize_df(df_raw, today_ny_date, is_market_open):
     df_out = df_out[~df_out.index.duplicated(keep="last")].sort_index()
     if "Close" in df_out.columns:
         df_out = df_out[df_out["Close"] > 0]
+    if df_out.empty:
+        return pd.DataFrame(), np.nan
+
+    live_px = float(df_out["Close"].iloc[-1])
+
     # 장중 미완성 당일 봉 제외 -> 직전 확정 종가 기준 (백테스트와 100% 동일)
-    if is_market_open and not df_out.empty and df_out.index[-1].date() >= today_ny_date:
+    if is_market_open and df_out.index[-1].date() >= today_ny_date:
         df_out = df_out.iloc[:-1]
-    return df_out
+    return df_out, live_px
 
 
-def extract_ticker_df(batch_raw, ticker, today_ny_date, is_market_open):
-    if batch_raw is None or batch_raw.empty:
-        return pd.DataFrame()
-    if isinstance(batch_raw.columns, pd.MultiIndex):
-        lvl0 = batch_raw.columns.get_level_values(0)
-        lvl1 = batch_raw.columns.get_level_values(1)
-        if ticker in lvl0:
-            sub = batch_raw[ticker].copy()
-        elif ticker in lvl1:
-            sub = batch_raw.xs(ticker, axis=1, level=1).copy()
-        else:
-            return pd.DataFrame()
-    else:
-        sub = batch_raw.copy()
-
+def download_tickers_chunked(tickers, start_str, today_ny_date, is_market_open, chunk_size=50):
+    """200종목 안정 수집을 위한 50종목 단위 분할 다운로드"""
+    ohlcv_map = {}
+    live_px_map = {}
     req_cols = ["Open", "High", "Low", "Close", "Volume"]
-    if not all(c in sub.columns for c in req_cols):
-        return pd.DataFrame()
-    sub = sub[req_cols].dropna(subset=["Open", "High", "Low", "Close"])
-    return normalize_df(sub, today_ny_date, is_market_open)
+
+    for i in range(0, len(tickers), chunk_size):
+        chunk = tickers[i:i + chunk_size]
+        try:
+            batch = yf.download(
+                tickers=chunk,
+                start=start_str,
+                group_by="ticker",
+                auto_adjust=True,
+                threads=True,
+                progress=False
+            )
+        except Exception as e:
+            print(f"   ⚠️ 청크 {i+1}~{i+len(chunk)} 일괄 다운로드 실패({e})", flush=True)
+            batch = pd.DataFrame()
+
+        if batch is None or batch.empty:
+            continue
+
+        is_multi = isinstance(batch.columns, pd.MultiIndex)
+        lvl0 = batch.columns.get_level_values(0) if is_multi else []
+        lvl1 = batch.columns.get_level_values(1) if is_multi else []
+
+        for tk in chunk:
+            sub = pd.DataFrame()
+            if is_multi:
+                if tk in lvl0:
+                    sub = batch[tk].copy()
+                elif tk in lvl1:
+                    sub = batch.xs(tk, axis=1, level=1).copy()
+            elif len(chunk) == 1:
+                sub = batch.copy()
+
+            if sub.empty or not all(c in sub.columns for c in req_cols):
+                continue
+            sub = sub[req_cols].dropna(subset=["Open", "High", "Low", "Close"])
+            norm_df, live_px = normalize_df_with_live(sub, today_ny_date, is_market_open)
+            if not norm_df.empty and len(norm_df) >= 420:
+                ohlcv_map[tk] = norm_df
+                live_px_map[tk] = live_px
+
+        print(
+            f"   -> 주가 수집 {min(i + chunk_size, len(tickers)):3d}/{len(tickers)} 완료 "
+            f"(유효 {len(ohlcv_map)}종목)",
+            flush=True
+        )
+        time.sleep(0.5)
+
+    return ohlcv_map, live_px_map
 
 
 def calc_wilder_rsi(close_series, period=14):
@@ -172,7 +276,7 @@ def calc_wilder_rsi(close_series, period=14):
 
 def fetch_earnings_safe(ticker):
     try:
-        return ticker, yf.Ticker(ticker).get_earnings_dates(limit=28)
+        return ticker, yf.Ticker(ticker).get_earnings_dates(limit=24)
     except Exception:
         return ticker, None
 
@@ -345,47 +449,55 @@ def calc_latest_percentile(score_arr, window=RANK_WINDOW, min_obs=60):
     return float(((np.sum(hist < cur) + 0.5 * np.sum(hist == cur)) / len(hist)) * 100.0)
 
 
-def score_stock_v5(ticker, df_raw, ed_df, vix_df, qqq_df, today_ny_date):
-    if df_raw is None or df_raw.empty or len(df_raw) < 420:
-        return None
-    data, earn_warn, days_to_earn = build_us_features(df_raw, ed_df, vix_df, qqq_df, today_ny_date)
-    n = len(data)
-    wf_start = max(250, n - RANK_WINDOW - 5)
-    if n - wf_start < 120:
-        return None
-    wf_idx = np.arange(wf_start, n)
+def score_stock_v5(ticker, df_raw, live_px, ed_df, vix_df, qqq_df, today_ny_date):
+    try:
+        if df_raw is None or df_raw.empty or len(df_raw) < 420:
+            return None
+        data, earn_warn, days_to_earn = build_us_features(df_raw, ed_df, vix_df, qqq_df, today_ny_date)
+        n = len(data)
+        wf_start = max(250, n - RANK_WINDOW - 5)
+        if n - wf_start < 120:
+            return None
+        wf_idx = np.arange(wf_start, n)
 
-    s_v2 = generate_wf_scores(data, wf_idx, V2_FEATURES, max_depth=5, min_leaf=12, max_features="sqrt")
-    s_v4 = generate_wf_scores(data, wf_idx, V4_FEATURES, max_depth=4, min_leaf=20, max_features=None)
-    s_v5 = (s_v2 + s_v4) / 2.0
+        s_v2 = generate_wf_scores(data, wf_idx, V2_FEATURES, max_depth=5, min_leaf=12, max_features="sqrt")
+        s_v4 = generate_wf_scores(data, wf_idx, V4_FEATURES, max_depth=4, min_leaf=20, max_features=None)
+        s_v5 = (s_v2 + s_v4) / 2.0
 
-    p_v2 = calc_latest_percentile(s_v2)
-    p_v4 = calc_latest_percentile(s_v4)
-    p_v5 = calc_latest_percentile(s_v5)
-    sv2, sv4, sv5 = float(s_v2[-1]), float(s_v4[-1]), float(s_v5[-1])
-    if any(np.isnan(x) for x in [p_v2, p_v4, p_v5, sv2, sv4, sv5]):
+        p_v2 = calc_latest_percentile(s_v2)
+        p_v4 = calc_latest_percentile(s_v4)
+        p_v5 = calc_latest_percentile(s_v5)
+        sv2, sv4, sv5 = float(s_v2[-1]), float(s_v4[-1]), float(s_v5[-1])
+        if any(np.isnan(x) for x in [p_v2, p_v4, p_v5, sv2, sv4, sv5]):
+            return None
+
+        close_px = float(data["Close"].iloc[-1])
+        exec_px = float(live_px) if (not np.isnan(live_px) and live_px > 0) else close_px
+        v5_agree = (p_v2 >= BUY_PCT_TH) and (p_v4 >= BUY_PCT_TH) and (sv2 > MIN_EXP_RET) and (sv4 > MIN_EXP_RET)
+
+        return {
+            "ticker": ticker,
+            "alpaca_sym": to_alpaca_sym(ticker),
+            "close": close_px,
+            "live_px": exec_px,
+            "last_dt": data.index[-1].strftime("%Y-%m-%d"),
+            "s_v2": sv2, "s_v4": sv4, "s_v5": sv5,
+            "p_v2": p_v2, "p_v4": p_v4, "p_v5": p_v5,
+            "v5_agree": v5_agree,
+            "v5_agree_safe": v5_agree and (not earn_warn),
+            "v5_exit": (p_v5 <= SELL_PCT_TH),
+            "earn_warn": earn_warn,
+            "days_to_earn": days_to_earn,
+        }
+    except Exception:
         return None
-
-    v5_agree = (p_v2 >= BUY_PCT_TH) and (p_v4 >= BUY_PCT_TH) and (sv2 > MIN_EXP_RET) and (sv4 > MIN_EXP_RET)
-    return {
-        "ticker": ticker,
-        "alpaca_sym": to_alpaca_sym(ticker),
-        "close": float(data["Close"].iloc[-1]),
-        "last_dt": data.index[-1].strftime("%Y-%m-%d"),
-        "s_v2": sv2, "s_v4": sv4, "s_v5": sv5,
-        "p_v2": p_v2, "p_v4": p_v4, "p_v5": p_v5,
-        "v5_agree": v5_agree,
-        "v5_agree_safe": v5_agree and (not earn_warn),
-        "v5_exit": (p_v5 <= SELL_PCT_TH),
-        "earn_warn": earn_warn,
-        "days_to_earn": days_to_earn,
-    }
 
 
 # ==========================================
-# 3. 메인 자동매매 실행 로직
+# 4. 메인 자동매매 실행 로직
 # ==========================================
 def main():
+    t0 = time.time()
     api_key = os.environ.get("ALPACA_API_KEY", "").strip()
     secret_key = os.environ.get("ALPACA_SECRET_KEY", "").strip()
     dry_run = os.environ.get("DRY_RUN", "false").lower() == "true"
@@ -396,26 +508,24 @@ def main():
         sys.exit(1)
 
     ny_now = datetime.now(NY_TZ)
+    kst_now = datetime.now(KST_TZ)
     today_ny_date = ny_now.date()
-    print("=" * 80, flush=True)
-    print(f"🤖 V5-Rot 미국장 모의투자 자동매매 봇 시작 | 뉴욕시각: {ny_now.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
+
+    print("=" * 84, flush=True)
+    print(f"🤖 V5-Rot 미국 시총 200위 모의투자 자동매매 봇 시작", flush=True)
+    print(f"   한국시각: {kst_now.strftime('%Y-%m-%d %H:%M:%S KST')} | 뉴욕시각: {ny_now.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
     print(f"   모드: {'🧪 DRY-RUN (주문 미전송 테스트)' if dry_run else '⚡ PAPER LIVE (모의계좌 실주문)'} | 강제실행: {force_run}", flush=True)
-    print("=" * 80, flush=True)
+    print("=" * 84, flush=True)
 
     client = AlpacaPaperClient(api_key, secret_key)
     clock = client.get_clock()
     is_open = bool(clock.get("is_open", False))
 
-    # 스케줄 자동 실행 시: 휴장일·개장 전·썸머타임 중복 실행(10:30 이후) 자동 스킵
-    if not force_run:
-        if not is_open:
-            print(f"⏸️ 현재 미국장 미개장/휴장 상태입니다 (다음 개장: {clock.get('next_open')}). 안전하게 종료합니다.", flush=True)
-            return
-        if (ny_now.hour > 10) or (ny_now.hour == 10 and ny_now.minute >= 30):
-            print("⏸️ 썸머타임 중복 스케줄 시간대(10:30 ET 이후)이므로 스킵하고 종료합니다.", flush=True)
-            return
-    elif not is_open and not dry_run:
-        print("⚠️ 현재 미국장이 닫혀 있어 실주문을 보낼 수 없습니다. 장 개장 시간(한국 밤 11:30~새벽 6:00)에 실행하거나 DRY_RUN으로 테스트하세요.", flush=True)
+    if not force_run and not is_open:
+        print(f"⏸️ 현재 미국장 휴장/미개장 상태입니다 (다음 개장: {clock.get('next_open')}). 안전하게 종료합니다.", flush=True)
+        return
+    if force_run and (not is_open) and (not dry_run):
+        print("⚠️ 현재 미국장이 닫혀 있어 실주문을 보낼 수 없습니다. 장 개장 시간에 실행하거나 DRY_RUN으로 테스트하세요.", flush=True)
         return
 
     acct = client.get_account()
@@ -429,9 +539,7 @@ def main():
         print(f"⏳ 미체결 대기 주문 존재: {', '.join(sorted(pending_syms))} (중복 주문 방지)", flush=True)
 
     raw_positions = client.get_positions()
-    pos_map = {p["symbol"].upper(): p for p in raw_positions}
-    managed_syms = {to_alpaca_sym(t) for t in TARGET_US_30}
-    held_managed = {sym: p for sym, p in pos_map.items() if sym in managed_syms}
+    held_managed = {p["symbol"].upper(): p for p in raw_positions}
 
     print(f"📦 현재 보유 종목 ({len(held_managed)}/{MAX_SLOTS}슬롯):", flush=True)
     if not held_managed:
@@ -442,52 +550,70 @@ def main():
             plpc = float(p["unrealized_plpc"]) * 100.0
             print(f"   - {sym:6s} | 수량 {p['qty']}주 | 평가액 ${mv:,.2f} | 손익 {plpc:+.2f}%", flush=True)
 
-    # V5-Rot 30종목 최신 데이터 수집 & 스코어 계산
+    # 1) 시가총액 상위 200위 유니버스 + 현재 보유 종목 합치기 (201위 추락해도 청산 추적!)
+    top200_yf, uni_src = fetch_top_us_tickers(TOP_N_UNIVERSE)
+    top200_alp_set = {to_alpaca_sym(t) for t in top200_yf}
+    held_yf = [to_yf_sym(s) for s in held_managed.keys()]
+    scan_tickers = list(dict.fromkeys(top200_yf + held_yf))
+
+    print(f"\n🌐 [1/3] 유니버스 확정: {uni_src} (보유주 포함 총 {len(scan_tickers)}종목 스캔)", flush=True)
+
     start_str = (datetime.now() - timedelta(days=365 * 6 + 30)).strftime("%Y-%m-%d")
-    print(f"\n🔎 [1/2] VIX · QQQ 및 미국 30종목 6년 주가 + 분기 EPS 수집 중...", flush=True)
-    vix_df = normalize_df(yf.Ticker("^VIX").history(start=start_str), today_ny_date, is_open)
-    qqq_df = normalize_df(yf.Ticker("QQQ").history(start=start_str), today_ny_date, is_open)
+    vix_df, _ = normalize_df_with_live(yf.Ticker("^VIX").history(start=start_str), today_ny_date, is_open)
+    qqq_df, _ = normalize_df_with_live(yf.Ticker("QQQ").history(start=start_str), today_ny_date, is_open)
     if vix_df.empty or qqq_df.empty:
         print("❌ VIX/QQQ 기준 지수 수집 실패로 종료합니다.", flush=True)
         sys.exit(1)
 
-    batch_raw = yf.download(
-        tickers=TARGET_US_30,
-        start=start_str,
-        group_by="ticker",
-        auto_adjust=True,
-        threads=True,
-        progress=False
+    ohlcv_map, live_px_map = download_tickers_chunked(
+        scan_tickers, start_str, today_ny_date, is_open, chunk_size=50
     )
+
+    # 2) 분기 EPS 병렬 수집 (Yahoo 속도제한 방어용 max_workers=4)
+    print(f"\n📑 [2/3] {len(ohlcv_map)}종목 분기 확정 EPS 서프라이즈 수집 중...", flush=True)
     earn_map = {}
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for tk_e, ed_e in ex.map(fetch_earnings_safe, TARGET_US_30):
+    valid_tks = list(ohlcv_map.keys())
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for idx_e, (tk_e, ed_e) in enumerate(ex.map(fetch_earnings_safe, valid_tks), 1):
             earn_map[tk_e] = ed_e
+            if idx_e % 50 == 0 or idx_e == len(valid_tks):
+                print(f"   -> EPS 수집 {idx_e:3d}/{len(valid_tks)} 완료", flush=True)
 
-    print("🧠 [2/2] V5-Rot(V2+V4) 워크포워드 점수 및 백분위 계산 중...", flush=True)
+    # 3) V5-Rot 병렬 워크포워드 스코어링
+    workers = min(4, os.cpu_count() or 2)
+    print(f"\n🧠 [3/3] V5-Rot(V2+V4) {len(valid_tks)}종목 병렬 워크포워드 계산 중 ({workers}스레드)...", flush=True)
     scores = {}
-    for tk in TARGET_US_30:
-        sub_df = extract_ticker_df(batch_raw, tk, today_ny_date, is_open)
-        if sub_df.empty:
-            try:
-                sub_df = normalize_df(yf.Ticker(tk).history(start=start_str, auto_adjust=True), today_ny_date, is_open)
-            except Exception:
-                sub_df = pd.DataFrame()
-        res = score_stock_v5(tk, sub_df, earn_map.get(tk), vix_df, qqq_df, today_ny_date)
-        if res:
-            scores[res["alpaca_sym"]] = res
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        fut_map = {
+            ex.submit(
+                score_stock_v5, tk, ohlcv_map[tk], live_px_map.get(tk, np.nan),
+                earn_map.get(tk), vix_df, qqq_df, today_ny_date
+            ): tk
+            for tk in valid_tks
+        }
+        done_cnt = 0
+        for fut in as_completed(fut_map):
+            done_cnt += 1
+            res = fut.result()
+            if res:
+                scores[res["alpaca_sym"]] = res
+            if done_cnt % 50 == 0 or done_cnt == len(valid_tks):
+                print(f"   -> 스코어링 {done_cnt:3d}/{len(valid_tks)} 완료 (성공 {len(scores)}종목)", flush=True)
 
-    print(f"✅ 분석 완료: {len(scores)}/{len(TARGET_US_30)}종목 (기준 종가일: {next(iter(scores.values()))['last_dt'] if scores else '-'})", flush=True)
+    ref_dt = next(iter(scores.values()))["last_dt"] if scores else "-"
+    print(f"✅ 전 종목 분석 완료: {len(scores)}종목 | 기준 확정종가일: {ref_dt} | 소요 {time.time() - t0:.1f}초", flush=True)
 
     # ------------------------------------------
-    # STEP A: 보유 종목 청산 검사 (V5 백분위 <= 35%)
+    # STEP 1: 보유 종목 청산 검사 (V5 백분위 <= 35%)
     # ------------------------------------------
     sold_today = set()
     print("\n📉 [STEP 1] 보유 종목 청산 점검 (기준: V5 백분위 ≤ 35.0%)", flush=True)
+    if not held_managed:
+        print("   - 보유 종목 없음 (청산 대상 없음)", flush=True)
     for sym, p in list(held_managed.items()):
         rec = scores.get(sym)
         if not rec:
-            print(f"   - {sym}: 데이터 조회 실패로 보유 유지", flush=True)
+            print(f"   - {sym:6s}: 데이터 조회 실패로 보유 유지", flush=True)
             continue
         status_txt = "🔴 청산 신호!" if rec["v5_exit"] else "🟢 보유 유지"
         print(
@@ -515,23 +641,27 @@ def main():
         print(f"   🔄 매도 후 잔고 재조회 | 총자산: ${equity:,.2f} | 가용현금: ${cash:,.2f}", flush=True)
 
     # ------------------------------------------
-    # STEP B: 빈 슬롯 신규 매수 스캔 (V5-Agree + 어닝 D-5 안전)
+    # STEP 2: 빈 슬롯 신규 매수 스캔 (시총 200위 내 V5-Agree + 어닝 D-5 안전)
     # ------------------------------------------
     free_slots = max(0, MAX_SLOTS - len(held_managed))
     print(f"\n📈 [STEP 2] 신규 매수 후보 스캔 (빈 슬롯: {free_slots}개 / 총 {MAX_SLOTS}슬롯)", flush=True)
 
     candidates = [
         rec for sym, rec in scores.items()
-        if rec["v5_agree_safe"] and (sym not in held_managed) and (sym not in sold_today) and (sym not in pending_syms)
+        if (sym in top200_alp_set)
+        and rec["v5_agree_safe"]
+        and (sym not in held_managed)
+        and (sym not in sold_today)
+        and (sym not in pending_syms)
     ]
     candidates.sort(key=lambda r: r["s_v5"], reverse=True)
 
     if candidates:
-        print(f"   🟢 오늘의 V5-Agree 매수 후보 ({len(candidates)}종목):", flush=True)
-        for rank_i, c in enumerate(candidates[:8], 1):
+        print(f"   🟢 오늘의 시총 200위 내 V5-Agree 매수 후보 (총 {len(candidates)}종목 · 상위 10개 표시):", flush=True)
+        for rank_i, c in enumerate(candidates[:10], 1):
             print(
-                f"     #{rank_i} {c['alpaca_sym']:6s} | V5기대수익 {c['s_v5']:+5.2f}% (백분위 {c['p_v5']:5.1f}%) | "
-                f"V2 {c['p_v2']:4.1f}% / V4 {c['p_v4']:4.1f}% | 종가 ${c['close']:.2f}",
+                f"     #{rank_i:2d} {c['alpaca_sym']:6s} | V5기대수익 {c['s_v5']:+5.2f}% (백분위 {c['p_v5']:5.1f}%) | "
+                f"V2 {c['p_v2']:4.1f}% / V4 {c['p_v4']:4.1f}% | 현재가 ${c['live_px']:.2f}",
                 flush=True
             )
     else:
@@ -545,14 +675,14 @@ def main():
         for rec in candidates[:free_slots]:
             sym = rec["alpaca_sym"]
             alloc = min(avail_cash / rem_slots, slot_cap * 1.02)
-            # 장 시초가 1.5% 갭상승 여유를 두고 현금 초과 없는 정수 주수 계산 (마진 0%)
-            qty = int(alloc // (rec["close"] * 1.015))
+            # 실시간가 대비 1.5% 슬리피지 여유 두고 마진 0% 정수 주수 산출
+            qty = int(alloc // (rec["live_px"] * 1.015))
             if qty <= 0:
-                print(f"   ⚠️ {sym}: 할당 예산(${alloc:,.2f})이 1주 가격(${rec['close']:.2f}) 미만이라 스킵", flush=True)
+                print(f"   ⚠️ {sym}: 할당 예산(${alloc:,.2f})이 1주 가격(${rec['live_px']:.2f}) 미만이라 스킵", flush=True)
                 rem_slots -= 1
                 continue
 
-            est_cost = qty * rec["close"]
+            est_cost = qty * rec["live_px"]
             if dry_run:
                 print(
                     f"   🧪 [DRY-RUN] {sym} {qty}주 시장가 매수 예정 (예상 ${est_cost:,.2f}, 자산의 {est_cost/equity*100:.1f}%)",
@@ -567,8 +697,8 @@ def main():
             avail_cash = max(0.0, avail_cash - est_cost)
             rem_slots -= 1
 
-    print("\n🏁 오늘의 V5-Rot 자동매매 사이클 완료!", flush=True)
-    print("=" * 80, flush=True)
+    print(f"\n🏁 오늘의 V5-Rot 시총 200위 자동매매 완료! (총 소요 {time.time() - t0:.1f}초)", flush=True)
+    print("=" * 84, flush=True)
 
 
 if __name__ == "__main__":

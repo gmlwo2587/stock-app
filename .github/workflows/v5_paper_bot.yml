@@ -1,0 +1,39 @@
+name: V5-Rot US Paper Bot
+
+on:
+  schedule:
+    # 평일 미국장 개장 10분 뒤 자동 실행 (썸머타임/겨울시간 둘 다 커버 · 중복은 파이썬이 자동 차단)
+    - cron: "40 13 * * 1-5"
+    - cron: "40 14 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "테스트 모드 (체크하면 주문 안 쏘고 로그만 출력 / 해제하면 모의계좌 실주문)"
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  run-v5-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas scikit-learn yfinance requests
+
+      - name: Run V5-Rot Alpaca Paper Bot
+        env:
+          ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+          ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          FORCE_RUN: ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
+        run: python paper_bot_us.py

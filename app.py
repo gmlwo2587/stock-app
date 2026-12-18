@@ -112,51 +112,63 @@ st.write(
     "**고정 5슬롯(종목당 20%) · V5 하위 35% 일괄 청산 · 평균 호흡 1~1.5개월(33.5거래일) 중기 스윙**"
 )
 
-
-@st.cache_data(ttl=21600, show_spinner=False)
+@st.cache_data(ttl=3600, show_spinner=False)
 def fetch_live_sp500_ranked():
     url = "https://www.slickcharts.com/sp500"
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         ),
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
     }
     try:
+        import requests
+        resp = requests.get(url, headers=headers, timeout=12)
+        resp.raise_for_status()
+        html = resp.text
+    except ImportError:
         req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
-        raw_syms = re.findall(r'/symbol/([A-Z0-9.\-]+)"', html)
-        cleaned, seen = [], set()
-        for sym in raw_syms:
-            yf_sym = sym.replace(".", "-").upper()
-            if yf_sym in DUPLICATE_CLASSES or yf_sym in seen:
-                continue
-            seen.add(yf_sym)
-            cleaned.append(yf_sym)
-        if len(cleaned) >= 200:
-            return cleaned
-    except Exception:
-        pass
-    return []
+
+    if "<tbody>" not in html:
+        raise RuntimeError("Slickcharts 순위표(tbody)를 찾지 못했습니다.")
+    body_html = html.split("<tbody>", 1)[1].split("</tbody>", 1)[0]
+
+    raw_syms = re.findall(r'href="/symbol/([A-Za-z0-9.\-]+)"', body_html)
+    cleaned, seen = [], set()
+    for sym in raw_syms:
+        yf_sym = sym.replace(".", "-").upper()
+        if (not yf_sym) or (yf_sym in DUPLICATE_CLASSES) or (yf_sym in seen):
+            continue
+        seen.add(yf_sym)
+        cleaned.append(yf_sym)
+
+    if len(cleaned) < 200:
+        raise RuntimeError(f"실시간 수집 종목 수 부족 ({len(cleaned)}개)")
+    return cleaned, datetime.now().strftime("%Y-%m-%d %H:%M")
 
 
 def build_top_cap_list(limit=100, include_adrs=True):
-    live_list = fetch_live_sp500_ranked()
-    if live_list:
-        source_label = "S&P 500 실시간 시총 순위"
+    try:
+        live_list, fetched_at = fetch_live_sp500_ranked()
+        source_label = f"S&P 500 실시간 시총 순위 (갱신: {fetched_at})"
         base = list(live_list)
         if include_adrs:
             extra = [t for t in MEGA_ADRS if t not in base]
             base = base[:10] + extra + base[10:]
             source_label += " + 초대형 ADR(TSM·ASML·ARM·NVO)"
         return base[:limit], source_label
-    source_label = "내장 미국 시총 TOP 200 리스트"
-    base = list(FALLBACK_US_TOP200)
-    if not include_adrs:
-        base = [t for t in base if t not in MEGA_ADRS]
-    return base[:limit], source_label
+    except Exception as e:
+        st.warning(f"⚠️ 실시간 시총 순위 조회 실패로 이번 스캔만 고정 백업 리스트를 사용합니다. (사유: {e})")
+        source_label = "내장 미국 시총 TOP 200 고정 백업 리스트"
+        base = list(FALLBACK_US_TOP200)
+        if not include_adrs:
+            base = [t for t in base if t not in MEGA_ADRS]
+        return base[:limit], source_label
+
 
 
 def normalize_df(df_raw):
